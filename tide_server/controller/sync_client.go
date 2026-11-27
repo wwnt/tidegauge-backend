@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,13 +11,12 @@ import (
 
 	"tide/internal/upstreamauth"
 	"tide/tide_server/db"
-	"tide/tide_server/global"
-	syncv2relay "tide/tide_server/syncv2/relay"
+	"tide/tide_server/relay"
 
 	"github.com/hashicorp/yamux"
 )
 
-// recvConnections is connections with upstream or tide gauge. Used to get data.
+// recvConnections holds active upstream sync states and legacy v1 station yamux sessions.
 var recvConnections sync.Map
 
 type upstreamSyncState struct {
@@ -47,38 +47,51 @@ func startSync(upstreamCfg db.Upstream) {
 		ctx:        ctx,
 		cancel:     cancel,
 	}
-	recvConnections.Store(upstreamCfg.Id, upstream) // store first
-
-	if global.Config.SyncV2.Enabled {
-		fetchUpstreamLoopV2(upstream)
-		return
-	}
+	recvConnections.Store(upstreamCfg.Id, upstream)
 
 	fetchUpstreamLoop(upstream)
 }
 
-func fetchUpstreamLoopV2(upstream *upstreamSyncState) {
-	syncv2relay.RunDownstreamWithRetry(
-		upstream.ctx,
-		relayDownstreamConfig(upstream),
-		relayDownstreamDeps(upstream),
-		10*time.Second,
-		func(err error) {
-			if err != nil {
-				// 用 Warn：反复重连失败（例如全量同步某一步每次都出错）在默认日志级别下必须可见。
-				slog.Warn("v2 下游同步断开，准备重连", "url", upstream.config.Url, "error", err)
-			}
-			// 断开后清理可用 items (保持现有语义)
-			if err := db.RemoveAvailableByUpstreamId(upstream.config.Id); err != nil {
-				slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", err)
-			}
-		},
-	)
-}
-
 func fetchUpstreamLoop(upstream *upstreamSyncState) {
 	for {
-		dialUpstream(upstream)
+		if upstream.httpClient != nil {
+			started := time.Now()
+			err := relay.RunDownstreamSync(upstream.ctx, relay.DownstreamConfig{
+				UpstreamID: upstream.config.Id,
+				BaseURL:    upstream.config.Url,
+				AuthClient: upstream.httpClient,
+				EditLock:   &editMu,
+				Notifier:   relayDownstreamNotifier{},
+				Logger:     slog.Default(),
+			})
+			dur := time.Since(started).Round(time.Millisecond)
+			if err == nil || errors.Is(err, context.Canceled) {
+				if availErr := db.RemoveAvailableByUpstreamId(upstream.config.Id); availErr != nil {
+					slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", availErr)
+				} else {
+					bumpConfigAndNotify()
+				}
+				if upstream.ctx.Err() != nil {
+					return
+				}
+			} else if errors.Is(err, relay.ErrRelayUnsupported) {
+				slog.Info("Upstream does not expose HTTP relay, falling back to legacy v1", "upstream_id", upstream.config.Id, "url", upstream.config.Url)
+				dialUpstream(upstream)
+			} else {
+				slog.Warn("Upstream HTTP relay sync disconnected, retrying",
+					"upstream_id", upstream.config.Id,
+					"url", upstream.config.Url,
+					"duration", dur,
+					"error", err,
+				)
+				if availErr := db.RemoveAvailableByUpstreamId(upstream.config.Id); availErr != nil {
+					slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", availErr)
+				} else {
+					bumpConfigAndNotify()
+				}
+			}
+		}
+
 		select {
 		case <-time.After(10 * time.Second):
 		case <-upstream.ctx.Done():
@@ -127,7 +140,6 @@ func newSyncUpgradeRequest(ctx context.Context, syncURL, bearerToken string) (*h
 	if err != nil {
 		return nil, err
 	}
-	// net/http/response.go: func isProtocolSwitchResponse()
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	addAuthorization(req, bearerToken)
@@ -146,15 +158,13 @@ func handleSyncClientConn(conn io.ReadWriteCloser, upstream *upstreamSyncState) 
 	defer func() {
 		slog.Debug("Sync client connection closed", "url", upstream.config.Url)
 		_ = session.Close()
-		// when the connection is closed, the upstream will be removed from the map
 		if err = db.RemoveAvailableByUpstreamId(upstream.config.Id); err != nil {
 			slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", err)
+		} else {
+			bumpConfigAndNotify()
 		}
 	}()
 
-	// 上游被删除或修改时 upstream.ctx 会被取消。取消请求的 context 对已经完成协议升级的
-	// 连接不起作用，必须主动关闭会话；否则被删除的上游还会继续往库里写数据，
-	// 被修改的上游则是新旧两个会话并存。（ctx 为 nil 只出现在直接构造 state 的测试里。）
 	if upstream.ctx != nil {
 		sessionDone := make(chan struct{})
 		defer close(sessionDone)

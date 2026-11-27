@@ -7,6 +7,10 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
+
+	"tide/common"
+	"tide/pkg/custype"
 	"tide/pkg/project"
 	"tide/pkg/pubsub"
 	"tide/tide_server/auth"
@@ -14,7 +18,10 @@ import (
 	"tide/tide_server/auth/usermanager"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
-	"time"
+	"tide/tide_server/relay"
+	"tide/tide_server/syncstation"
+
+	"github.com/google/uuid"
 )
 
 var (
@@ -24,6 +31,10 @@ var (
 
 	userManager   auth.UserManager
 	authorization auth.Permission
+
+	feedNotifier  *relay.FeedNotifier
+	stationServer *syncstation.Server
+	relayServer   *relay.Server
 )
 
 const (
@@ -57,7 +68,6 @@ func Init() {
 			slog.Error("Failed to generate JWT signing key", "error", err)
 			os.Exit(1)
 		}
-		// jwt.expire 缺省为 0 时签出的令牌立刻过期，表现为"能登录但所有请求 401"。
 		expire := global.Config.Jwt.Expire * time.Second
 		if expire <= 0 {
 			expire = defaultJwtExpire
@@ -69,7 +79,6 @@ func Init() {
 			"navi-tech.net",
 			expire,
 		)
-		// schema.sql 预置的超级管理员带着公开的初始密码；仍在使用时每次启动都高声提醒。
 		if jwtManager.CheckUserPwd(schemaDefaultAdminUsername, schemaDefaultAdminPassword) {
 			slog.Error("SECURITY: the built-in super admin still uses the default password from schema.sql; change it now",
 				"username", schemaDefaultAdminUsername)
@@ -79,16 +88,31 @@ func Init() {
 
 	authorization = permission.NewPostgres(db.TideDB)
 
-	// Initialize pubsub instances and hub
 	dataBroker := pubsub.NewBroker()
 	delayedDataBroker := pubsub.NewDelayedBroker(dataBroker, global.Config.Tide.DataDelaySec*time.Second)
 	missingDataBroker := pubsub.NewBroker()
 	statusBroker := pubsub.NewBroker()
+	statusEventBroker := pubsub.NewBroker()
 	configBroker := pubsub.NewBroker()
-	hub = NewSyncHub(dataBroker, delayedDataBroker, missingDataBroker, statusBroker, configBroker, userManager, authorization)
+	hub = NewSyncHub(dataBroker, delayedDataBroker, missingDataBroker, statusBroker, statusEventBroker, configBroker, userManager, authorization)
 
-	// Sync V2 (station + relay) depends on hub/userManager/authorization.
-	initSyncV2()
+	feedNotifier = relay.NewFeedNotifier()
+	stationServer = &syncstation.Server{
+		InfoSyncer:     stationInfoSyncer{},
+		Notifier:       stationIngestNotifier{},
+		RemoteAddrFunc: requestRemoteAddr,
+		Logger:         slog.Default(),
+	}
+	relayServer = &relay.Server{
+		Auth: relay.AuthDeps{
+			Permission:          authorization,
+			UsernameFromRequest: requestUsername,
+			RoleFromRequest:     requestRole,
+		},
+		Notifier:     feedNotifier,
+		DataDelaySec: func() time.Duration { return global.Config.Tide.DataDelaySec * time.Second },
+		Logger:       slog.Default(),
+	}
 
 	upstreams, err := db.GetUpstreams()
 	if err != nil {
@@ -99,7 +123,6 @@ func Init() {
 		go startSync(upstream)
 	}
 	go tideDataReceiver()
-	//go cameraStorage()
 
 	r := setupRouter()
 
@@ -109,4 +132,132 @@ func Init() {
 			os.Exit(1)
 		}
 	}()
+}
+
+func bumpConfigAndNotify() {
+	if _, err := db.BumpConfigVersion(); err != nil {
+		slog.Error("Failed to bump config_version", "error", err)
+	}
+	if feedNotifier != nil {
+		feedNotifier.Notify()
+	}
+}
+
+func publishIngestResult(res db.IngestResult, identifiers map[uuid.UUID]string, delayed bool) {
+	if hub == nil {
+		return
+	}
+	const backfillCutoff = 5 * time.Minute
+	now := time.Now()
+	for _, pt := range res.DataPoints {
+		stationItem := common.StationItemStruct{StationId: pt.StationID, ItemName: pt.ItemName}
+		data := common.DataTimeStruct{
+			Value:       pt.Value,
+			Millisecond: custype.ToUnixMs(pt.RecordedAt),
+		}
+		if now.Sub(pt.RecordedAt) > backfillCutoff {
+			if delayed {
+				hub.Publish(BrokerMissingData, forwardDataStruct{
+					Type:              kMsgMissData,
+					StationItemStruct: stationItem,
+					DataTimeStruct:    data,
+				}, stationItem)
+			}
+			continue
+		}
+		msgType := kMsgData
+		if pt.IsGPIO {
+			msgType = kMsgDataGpio
+		}
+		msg := forwardDataStruct{
+			Type:              msgType,
+			StationItemStruct: stationItem,
+			DataTimeStruct:    data,
+		}
+		if delayed {
+			hub.PublishDelayedData(msg, stationItem)
+		} else {
+			hub.Publish(BrokerData, msg, stationItem)
+		}
+	}
+
+	for _, ev := range res.StatusEvents {
+		identifier := identifiers[ev.StationID]
+		hub.Publish(BrokerStatusEvent, SendMsgStruct{
+			Type: kMsgStatusEvent,
+			Body: StatusEventBody{
+				Seq:        ev.Seq,
+				StationId:  ev.StationID,
+				Identifier: identifier,
+				ItemName:   ev.ItemName,
+				Status:     ev.Status,
+				Detail:     ev.Detail,
+				ChangedAt:  custype.ToUnixMs(ev.ChangedAt),
+			},
+		}, nil)
+
+		if ev.ItemName == "" {
+			hub.Publish(BrokerStatus, SendMsgStruct{
+				Type: kMsgUpdateStationStatus,
+				Body: common.StationStatusStruct{
+					StationId:          ev.StationID,
+					Identifier:         identifier,
+					StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
+				},
+			}, nil)
+		} else {
+			hub.Publish(BrokerStatus, SendMsgStruct{
+				Type: kMsgUpdateItemStatus,
+				Body: common.FullItemStatusStruct{
+					StationId:  ev.StationID,
+					Identifier: identifier,
+					RowIdItemStatusStruct: common.RowIdItemStatusStruct{
+						RowId: ev.Seq,
+						ItemStatusStruct: common.ItemStatusStruct{
+							ItemName:           ev.ItemName,
+							StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
+						},
+					},
+				},
+			}, nil)
+		}
+	}
+
+	if feedNotifier != nil && (len(res.DataPoints) > 0 || len(res.StatusEvents) > 0) {
+		feedNotifier.Notify()
+	}
+}
+
+type stationInfoSyncer struct{}
+
+func (stationInfoSyncer) SyncStationInfo(stationID uuid.UUID, info common.StationInfoStruct) error {
+	ok, changed := SyncStationInfo(stationID, info)
+	if !ok {
+		return errors.New("failed to sync station info")
+	}
+	if changed {
+		bumpConfigAndNotify()
+	}
+	return nil
+}
+
+type stationIngestNotifier struct{}
+
+func (stationIngestNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, delayed bool) {
+	publishIngestResult(res, identifiers, delayed)
+}
+
+type relayDownstreamNotifier struct{}
+
+func (relayDownstreamNotifier) OnConfigChanged(available common.UUIDStringsMap) {
+	if len(available) > 0 {
+		hub.BroadcastAvailableChange(available)
+	}
+	if feedNotifier != nil {
+		feedNotifier.Notify()
+	}
+}
+
+func (relayDownstreamNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string) {
+	publishIngestResult(res, identifiers, false)
 }

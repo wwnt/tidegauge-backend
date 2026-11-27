@@ -148,10 +148,10 @@ func GlobalWebsocket(w http.ResponseWriter, r *http.Request) {
 	hub.TrackSubscriber(username, subscriber, connTypeWebBrowser)
 	defer func() {
 		hub.UntrackSubscriber(username, subscriber)
-		hub.Unsubscribe(BrokerStatus, subscriber)
+		hub.Unsubscribe(BrokerStatusEvent, subscriber)
 	}()
 
-	hub.Subscribe(BrokerStatus, subscriber, nil)
+	hub.Subscribe(BrokerStatusEvent, subscriber, nil)
 	go runWebsocketPing(ctx, cancel, wsw, wsPingInterval, wsPingTimeout)
 
 	// 读循环必须常驻：它既消费控制帧（pong/close，见 runWebsocketPing 的说明），

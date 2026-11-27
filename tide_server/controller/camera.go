@@ -21,7 +21,7 @@ import (
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
-	syncv2station "tide/tide_server/syncv2/station"
+	"tide/tide_server/syncstation"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/yamux"
@@ -123,12 +123,12 @@ func CameraLiveSnapshot(w http.ResponseWriter, r *http.Request) {
 	// （validateLiveSnapshotMiddleware）。是否要像 /cameraLatestSnapshot 那样再按
 	// permissions_camera_status 收紧，是权限模型上的取舍，现状保持不变。
 
-	if b, snapErr := v2SnapshotOrErr(stationID, name, 30*time.Second); snapErr == nil {
+	if b, snapErr := stationServer.RequestSnapshot(stationID, name, 30*time.Second); snapErr == nil {
 		w.Header().Set("Content-Type", "image/jpeg")
 		_, _ = w.Write(b)
 		return
-	} else if !errors.Is(snapErr, syncv2station.ErrStationNotConnected) {
-		slog.Warn("Live snapshot via sync v2 failed", "station_id", stationID, "camera", name, "error", snapErr)
+	} else if !errors.Is(snapErr, syncstation.ErrStationNotConnected) {
+		slog.Warn("Live snapshot via station stream failed", "station_id", stationID, "camera", name, "error", snapErr)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}

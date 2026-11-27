@@ -1,6 +1,6 @@
 {
     "listen": "localhost:7100",
-    "server": "192.168.5.4:7102",
+    "server": "http://192.168.5.4:7100",
     "identifier": "station1",
     "devices": {},
     "db": {

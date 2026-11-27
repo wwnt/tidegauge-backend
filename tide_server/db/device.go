@@ -58,16 +58,29 @@ update set specs=excluded.specs, last_maintenance=excluded.last_maintenance wher
 }
 
 func DelDevice(stationId uuid.UUID, deviceName string) (int64, error) {
-	var (
-		err error
-		res sql.Result
-	)
-	if deviceName == "" {
-		res, err = TideDB.Exec("delete from devices where station_id=$1", stationId)
-	} else {
-		res, err = TideDB.Exec("delete from devices where station_id=$1 and name=$2", stationId, deviceName)
+	tx, err := TideDB.Begin()
+	if err != nil {
+		return 0, err
 	}
-	return checkResult(res, err)
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
+	if deviceName == "" {
+		if _, err = tx.Exec("update items set device_name=null where station_id=$1 and device_name is not null", stationId); err != nil {
+			return 0, err
+		}
+		res, err = tx.Exec("delete from devices where station_id=$1", stationId)
+	} else {
+		if _, err = tx.Exec("update items set device_name=null where station_id=$1 and device_name=$2", stationId, deviceName); err != nil {
+			return 0, err
+		}
+		res, err = tx.Exec("delete from devices where station_id=$1 and name=$2", stationId, deviceName)
+	}
+	n, err := checkResult(res, err)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
 }
 
 func GetDeviceRecords() ([]DeviceRecord, error) {

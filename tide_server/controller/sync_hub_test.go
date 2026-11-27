@@ -57,6 +57,7 @@ func TestSyncHub_BrokerOverflowCancelsTrackedSubscriber(t *testing.T) {
 		pubsub.NewBroker(),
 		pubsub.NewBroker(),
 		pubsub.NewBroker(),
+		pubsub.NewBroker(),
 		nil,
 		nil,
 	)
@@ -84,6 +85,7 @@ func TestSyncHub_UpdatePermissions_ConfigChannelFullCancelsSubscriber(t *testing
 	h := NewSyncHub(
 		dataBroker,
 		pubsub.NewDelayedBroker(dataBroker, 0),
+		pubsub.NewBroker(),
 		pubsub.NewBroker(),
 		pubsub.NewBroker(),
 		pubsub.NewBroker(),

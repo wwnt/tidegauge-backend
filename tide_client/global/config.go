@@ -19,14 +19,11 @@ type Ftp struct {
 }
 
 var Config struct {
-	LogLevel string `json:"log_level"`
-	Listen   string `json:"listen"`
-	Server   string `json:"server"`
-	SyncV2   struct {
-		Enabled bool   `json:"enabled"`
-		Addr    string `json:"addr"`
-	} `json:"sync_v2"`
+	LogLevel   string              `json:"log_level"`
+	Listen     string              `json:"listen"`
+	Server     string              `json:"server"`
 	Identifier string              `json:"identifier"`
+	Token      string              `json:"token"`
 	Devices    map[string][]string `json:"devices"`
 	Db         struct {
 		Dsn      string `json:"dsn"`
@@ -56,7 +53,6 @@ func Init(name string) {
 		log.Fatal(err)
 	}
 
-	// Initialize logger
 	initLogger()
 
 	CronJob = cron.New(
@@ -66,7 +62,6 @@ func Init(name string) {
 }
 
 func initLogger() {
-	// Set log handler based on configuration level
 	var level slog.Level
 	switch Config.LogLevel {
 	case "debug":
@@ -81,7 +76,6 @@ func initLogger() {
 		level = slog.LevelInfo
 	}
 
-	// Use tinted text logs for readability.
 	handler := tint.NewHandler(os.Stdout, &tint.Options{
 		Level:      level,
 		TimeFormat: time.DateTime,

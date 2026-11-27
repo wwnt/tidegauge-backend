@@ -7,7 +7,7 @@
 * [4. Init sqlite database tables](#4-init-sqlite-database-tables)
 * [5. Build client on wsl2 or Linux](#5-build-client-on-wsl2-or-linux)
 * [6. Install as service](#6-install-as-service)
-* [6.1 Enable Sync v2](#61-enable-sync-v2)
+* [6.1 Server sync configuration](#61-server-sync-configuration)
 * [7. Determine location of the usb serial device](#7-determine-location-of-the-usb-serial-device)
   * [7.1. Checkout which id is the USB serial device we just inserted](#71-checkout-which-id-is-the-usb-serial-device-we-just-inserted)
 * [8. Sensor Init](#8-sensor-init)
@@ -79,11 +79,10 @@ Check [arduino/README.md](../arduino/README.md)
 
 # 4. Init sqlite database tables
 
+`tide_client` automatically initializes the four local SQLite tables (`items`, `item_data`, `status_events`, `sync_state` — see `tide_client/schema.sql`) on startup if they do not exist yet. You can also apply the schema manually:
+
 ```shell
-pi@raspberrypi:~ $ sqlite3 /home/pi/tide/data.db
-SQLite version 3.34.1 2021-01-20 14:10:07
-Enter ".help" for usage hints.
-sqlite> .read tide_client/schema.sql
+sqlite3 /home/pi/tide/data.db < tide_client/schema.sql
 ```
 
 # 5. Build client on wsl2 or Linux
@@ -115,33 +114,22 @@ sudo cp tidegauge.service /etc/systemd/system
 
 Then start the service `sudo systemctl enable --now tidegauge.service`
 
-# 6.1 Enable Sync v2
+# 6.1 Server sync configuration
 
-Add `sync_v2` in `config.json` to use the new interface:
+Set `server` in `config.json` to the backend server HTTP base URL (including scheme):
 
 ```json
 {
   "log_level": "info",
-  "sync_v2": {
-    "enabled": true,
-    "addr": "http://server.example.com:7100"
-  }
+  "server": "http://server.example.com:7100"
 }
 ```
 
-`sync_v2.addr` must include the scheme, for example `http://server.example.com:7100`.
-
 Runtime behavior:
 
-- if `sync_v2.enabled=false` or `sync_v2.addr` is empty, the client uses legacy v1 sync
-- if v2 is enabled, the client keeps retrying the v2 session every 3 seconds after disconnect
-- a failed v2 connection does not automatically switch the process back to v1
-
-Code layout:
-
-- `tide_client/controller/common.go` starts the sync loop
-- `tide_client/controller/sync_v2.go` wires database, pubsub and camera dependencies into the v2 client
-- `tide_client/syncv2/*` owns the v2 protocol session, replay and realtime forwarding
+- `tide_client/controller/common.go` initializes local items (including `rpi_cpu_temp` on Raspberry Pi when `vcgencmd` is available), writes each polling round atomically via `tide_client/db/store.go`, and wakes the sync uploader.
+- `tide_client/controller/sync_client.go` upgrades `POST /sync/station`, uploads acknowledged 500-row binary columnar batches for both backlog and live readings on the same path, and handles reverse ONVIF snapshot streams.
+- Cleanup (`tide_client/controller/disk_clean.go`) only deletes expired rows whose `seq` has already been acknowledged by the server.
 
 Related docs:
 

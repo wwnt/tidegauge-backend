@@ -19,7 +19,6 @@ func syncDataClient(conn net.Conn) {
 	decoder := json.NewDecoder(conn)
 
 	var err error
-	var receivedItems = make(map[common.StationItemStruct]struct{})
 	for {
 		var msg forwardDataStruct
 		if err = decoder.Decode(&msg); err != nil {
@@ -29,29 +28,25 @@ func syncDataClient(conn net.Conn) {
 			break
 		}
 
-		// First time received
-		if _, ok := receivedItems[msg.StationItemStruct]; !ok {
-			receivedItems[msg.StationItemStruct] = struct{}{}
-			slog.Debug("First time receiving data", "station_id", msg.StationId, "item_name", msg.ItemName)
-			// First make sure the table exists
-			if err = db.MakeSureTableExist(msg.ItemName); err != nil {
-				slog.Error("Failed to create table for item", "item_name", msg.ItemName, "error", err)
-				return
-			}
-		}
-		// save and publish
-		if n, err := db.SaveDataHistory(msg.StationId, msg.ItemName, msg.Value, msg.Millisecond.ToTime()); err != nil {
+		res, err := db.Ingest([]db.IngestPoint{{
+			StationID:  msg.StationId,
+			ItemName:   msg.ItemName,
+			RecordedAt: msg.Millisecond.ToTime(),
+			Value:      msg.Value,
+			IsGPIO:     msg.Type == kMsgDataGpio,
+		}}, nil, nil, nil)
+		if err != nil {
 			slog.Error("Failed to save data history", "station_id", msg.StationId, "item_name", msg.ItemName, "error", err)
 			return
-		} else if n > 0 {
-			if msg.Type == kMsgDataGpio {
-				_, _ = db.UpdateItemStatus(msg.StationId, msg.ItemName, common.NoStatus, msg.Millisecond.ToTime())
-			}
+		}
+		if len(res.DataPoints) > 0 {
 			if msg.Type == kMsgMissData {
 				hub.Publish(BrokerMissingData, msg, msg.StationItemStruct)
 			} else {
-				// msg.Type == kMsgData
 				hub.Publish(BrokerData, msg, msg.StationItemStruct)
+			}
+			if feedNotifier != nil {
+				feedNotifier.Notify()
 			}
 		}
 	}
@@ -92,27 +87,26 @@ func fillMissDataClient(conn net.Conn) (retOk bool) {
 		slog.Error("Failed to decode stations miss data", "error", err)
 		return
 	}
+
+	var points []db.IngestPoint
 	for stationId, missData := range stationsMissData {
 		for itemName, ds := range missData {
 			slog.Debug("Processing miss data", "item_name", itemName, "data_count", len(ds))
 			for _, data := range ds {
-				if err = db.MakeSureTableExist(itemName); err != nil {
-					slog.Error("Failed to create table for item", "item_name", itemName, "error", err)
-					return
-				}
-				if n, err := db.SaveDataHistory(stationId, itemName, data.Value, data.Millisecond.ToTime()); err != nil {
-					slog.Error("Failed to save miss data history", "station_id", stationId, "item_name", itemName, "error", err)
-					return
-				} else if n > 0 {
-					stationItem := common.StationItemStruct{StationId: stationId, ItemName: itemName}
-					hub.Publish(BrokerMissingData, forwardDataStruct{
-						Type:              kMsgMissData,
-						StationItemStruct: stationItem,
-						DataTimeStruct:    data,
-					}, stationItem)
-				}
+				points = append(points, db.IngestPoint{
+					StationID:  stationId,
+					ItemName:   itemName,
+					RecordedAt: data.Millisecond.ToTime(),
+					Value:      data.Value,
+				})
 			}
 		}
 	}
+	res, err := db.Ingest(points, nil, nil, nil)
+	if err != nil {
+		slog.Error("Failed to save miss data history", "error", err)
+		return
+	}
+	publishIngestResult(res, nil, true)
 	return true
 }

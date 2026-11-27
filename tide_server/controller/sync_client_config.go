@@ -61,12 +61,24 @@ func fullSyncConfigClient(conn net.Conn, upstream *upstreamSyncState) (retOk boo
 			slog.Error("Failed to update station status", "station_id", stationFull.Id, "error", err)
 			return
 		} else if n > 0 {
-			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgUpdateStationStatus, Body: common.StationStatusStruct{
+			body := common.StationStatusStruct{
 				StationId:          stationFull.Id,
 				Identifier:         stationFull.Identifier,
 				StatusChangeStruct: common.StatusChangeStruct{Status: stationFull.Status, ChangedAt: stationFull.StatusChangedAt},
-			}}, nil)
-		} //If there is no update, there is no need to publish
+			}
+			hub.Publish(BrokerStatus, SendMsgStruct{Type: kMsgUpdateStationStatus, Body: body}, nil)
+			if stationFull.Status != "" && stationFull.StatusChangedAt > 0 {
+				hub.Publish(BrokerStatusEvent, SendMsgStruct{
+					Type: kMsgStatusEvent,
+					Body: StatusEventBody{
+						StationId:  stationFull.Id,
+						Identifier: stationFull.Identifier,
+						Status:     stationFull.Status,
+						ChangedAt:  stationFull.StatusChangedAt,
+					},
+				}, nil)
+			}
+		}
 		// update devices
 		newDevices := make(map[string]struct{})
 		for _, device := range stationFull.Devices {
@@ -181,9 +193,19 @@ func fullSyncConfigClient(conn net.Conn, upstream *upstreamSyncState) (retOk boo
 					StationId:             stationId,
 					RowIdItemStatusStruct: statusLog,
 				}}, nil)
+				hub.Publish(BrokerStatusEvent, SendMsgStruct{
+					Type: kMsgStatusEvent,
+					Body: StatusEventBody{
+						StationId: stationId,
+						ItemName:  statusLog.ItemName,
+						Status:    statusLog.Status,
+						ChangedAt: statusLog.ChangedAt,
+					},
+				}, nil)
 			}
 		}
 	}
+	bumpConfigAndNotify()
 	return true
 }
 
@@ -333,18 +355,52 @@ func handleSyncConfigMsg(msg RcvMsgStruct, upstream *upstreamSyncState) (retOk b
 		}
 		if n > 0 {
 			hub.BroadcastAvailableChange(body)
+			bumpConfigAndNotify()
 			return true
 		}
 	}
 	if n > 0 {
-		// Convert RcvMsgStruct to SendMsgStruct so v2 consumers can type-assert.
+		// Convert RcvMsgStruct to SendMsgStruct so consumers can type-assert.
 		// Body remains json.RawMessage, which json.Marshal passes through as-is.
 		sendMsg := SendMsgStruct{Type: msg.Type, Body: msg.Body}
 		switch msg.Type {
 		case kMsgUpdateStationStatus, kMsgUpdateItemStatus:
 			hub.Publish(BrokerStatus, sendMsg, nil)
+			switch msg.Type {
+			case kMsgUpdateStationStatus:
+				var body common.StationStatusStruct
+				if json.Unmarshal(msg.Body, &body) == nil {
+					hub.Publish(BrokerStatusEvent, SendMsgStruct{
+						Type: kMsgStatusEvent,
+						Body: StatusEventBody{
+							StationId:  body.StationId,
+							Identifier: body.Identifier,
+							Status:     body.Status,
+							ChangedAt:  body.ChangedAt,
+						},
+					}, nil)
+				}
+			case kMsgUpdateItemStatus:
+				var body common.FullItemStatusStruct
+				if json.Unmarshal(msg.Body, &body) == nil {
+					hub.Publish(BrokerStatusEvent, SendMsgStruct{
+						Type: kMsgStatusEvent,
+						Body: StatusEventBody{
+							StationId:  body.StationId,
+							Identifier: body.Identifier,
+							ItemName:   body.ItemName,
+							Status:     body.Status,
+							ChangedAt:  body.ChangedAt,
+						},
+					}, nil)
+				}
+			}
+			if feedNotifier != nil {
+				feedNotifier.Notify()
+			}
 		default:
 			hub.Publish(BrokerConfig, sendMsg, nil)
+			bumpConfigAndNotify()
 		}
 	}
 	return true

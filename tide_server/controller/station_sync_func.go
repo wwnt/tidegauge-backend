@@ -5,16 +5,15 @@ import (
 	"log/slog"
 
 	"tide/common"
+	"tide/pkg/custype"
 	"tide/tide_server/db"
 
 	"github.com/google/uuid"
 )
 
-func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk bool) {
-	//stream, _ := net.Pipe()
+func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk bool, changed bool) {
 	var err error
 
-	// update items and devices
 	var (
 		oldItems   = make(map[string]db.Item)
 		newItems   = make(map[string]db.Item)
@@ -38,15 +37,15 @@ func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk 
 			oldItems[item.Name] = item
 		}
 	}
-	// create device first because item need device
+
 	for deviceName, items := range info.Devices {
 		if _, ok := oldDevices[deviceName]; !ok {
-			// only create device
 			var device = db.Device{StationId: stationId, Name: deviceName}
-			if err = db.EditDevice(device); err != nil { // add device
+			if err = db.EditDevice(device); err != nil {
 				slog.Error("Failed to add device", "station_id", stationId, "device_name", deviceName, "error", err)
 				return
 			}
+			changed = true
 			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncDevice, Body: device}, nil)
 		} else {
 			oldDevices[deviceName] = true
@@ -58,9 +57,11 @@ func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk 
 
 	for deviceName, keep := range oldDevices {
 		if !keep {
-			if _, err = db.DelDevice(stationId, deviceName); err != nil {
+			if n, err := db.DelDevice(stationId, deviceName); err != nil {
 				slog.Error("Failed to delete device", "station_id", stationId, "device_name", deviceName, "error", err)
 				return
+			} else if n > 0 {
+				changed = true
 			}
 			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgDelDevice, Body: db.Device{StationId: stationId, Name: deviceName}}, nil)
 		}
@@ -68,28 +69,28 @@ func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk 
 
 	for itemName := range oldItems {
 		if _, ok := newItems[itemName]; !ok {
-			// delete item
-			if _, err = db.DelItem(stationId, itemName); err != nil {
+			if n, err := db.DelItem(stationId, itemName); err != nil {
 				slog.Error("Failed to delete item", "station_id", stationId, "item_name", itemName, "error", err)
 				return
+			} else if n > 0 {
+				changed = true
 			}
 			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgDelItem, Body: db.Item{StationId: stationId, Name: itemName}}, nil)
 		}
 	}
 	var numNewItems int
 	for itemName, newItemInfo := range newItems {
-		// item info changed
 		oldItemInfo, ok := oldItems[itemName]
 		if !ok {
 			numNewItems++
 		}
-		// 只有新增的 item，或设备名/类型变了的 item 才需要写库并广播。
 		if !ok || oldItemInfo.DeviceName != newItemInfo.DeviceName || oldItemInfo.Type != newItemInfo.Type {
 			item := db.Item{StationId: stationId, Name: itemName, Type: newItemInfo.Type, DeviceName: newItemInfo.DeviceName}
 			if err = db.EditItem(item); err != nil {
 				slog.Error("Failed to edit item", "station_id", stationId, "item_name", itemName, "error", err)
 				return
 			}
+			changed = true
 			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncItem, Body: item}, nil)
 		}
 	}
@@ -105,13 +106,13 @@ func SyncStationInfo(stationId uuid.UUID, info common.StationInfoStruct) (retOk 
 			slog.Error("Failed to sync station cameras", "station_id", stationId, "error", err)
 			return
 		} else if n > 0 {
+			changed = true
 			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncStationCannotEdit, Body: db.Station{Id: stationId, Cameras: camerasJson}}, nil)
 		}
 	}
-	return true
+	return true, changed
 }
 
-// WriteItemsLatest get the last record time of each item
 func WriteItemsLatest(encoder *json.Encoder, stationId uuid.UUID, devices map[string]map[string]string) (retOk bool) {
 	var itemsLatest = make(common.StringMsecMap)
 	for _, items := range devices {
@@ -132,7 +133,6 @@ func WriteItemsLatest(encoder *json.Encoder, stationId uuid.UUID, devices map[st
 	return true
 }
 
-// WriteLatestStatusLogRowId get the latest status log's rowId
 func WriteLatestStatusLogRowId(encoder *json.Encoder, stationId uuid.UUID) (retOk bool) {
 	latestStatusLogRowId, err := db.GetLatestStatusLogRowId(stationId)
 	if err != nil {
@@ -154,22 +154,25 @@ func ReadMissData(decoder *json.Decoder, stationId uuid.UUID) (retOk bool) {
 		slog.Error("Failed to decode miss data", "station_id", stationId, "error", err)
 		return
 	}
+
+	var points []db.IngestPoint
 	for itemName, ds := range missData {
 		slog.Debug("Processing miss data", "station_id", stationId, "item_name", itemName, "data_count", len(ds))
 		for _, dataTime := range ds {
-			if n, err := db.SaveDataHistory(stationId, itemName, dataTime.Value, dataTime.Millisecond.ToTime()); err != nil {
-				slog.Error("Failed to save miss data history", "station_id", stationId, "item_name", itemName, "error", err)
-				return
-			} else if n > 0 {
-				stationItem := common.StationItemStruct{StationId: stationId, ItemName: itemName}
-				hub.Publish(BrokerMissingData, forwardDataStruct{
-					Type:              kMsgMissData,
-					StationItemStruct: stationItem,
-					DataTimeStruct:    dataTime,
-				}, stationItem)
-			}
+			points = append(points, db.IngestPoint{
+				StationID:  stationId,
+				ItemName:   itemName,
+				RecordedAt: dataTime.Millisecond.ToTime(),
+				Value:      dataTime.Value,
+			})
 		}
 	}
+	res, err := db.Ingest(points, nil, nil, nil)
+	if err != nil {
+		slog.Error("Failed to save miss data history", "station_id", stationId, "error", err)
+		return
+	}
+	publishIngestResult(res, nil, true)
 	return true
 }
 
@@ -181,32 +184,50 @@ func ReadMissStatusLogs(decoder *json.Decoder, stationId uuid.UUID) (retOk bool)
 		return
 	}
 	slog.Debug("Processing miss status logs", "station_id", stationId, "log_count", len(missStatusLogs))
-	// The last index of each item
-	var latestLogIndexByItem = make(map[string]int)
-	for i, statusLog := range missStatusLogs {
-		latestLogIndexByItem[statusLog.ItemName] = i
-	}
-	for _, i := range latestLogIndexByItem {
-		statusLog := missStatusLogs[i]
-		_, err = db.UpdateItemStatus(stationId, statusLog.ItemName, statusLog.Status, statusLog.ChangedAt.ToTime())
-		if err != nil {
-			slog.Error("Failed to update item status from miss logs", "station_id", stationId, "item_name", statusLog.ItemName, "error", err)
-			return
-		}
-	}
-	// update items status
+
+	events := make([]db.IngestStatusEvent, 0, len(missStatusLogs))
 	for _, statusLog := range missStatusLogs {
-		n, err := db.SaveItemStatusLog(stationId, statusLog.RowId, statusLog.ItemName, statusLog.Status, statusLog.ChangedAt.ToTime())
-		if err != nil {
-			slog.Error("Failed to save item status log", "station_id", stationId, "item_name", statusLog.ItemName, "row_id", statusLog.RowId, "error", err)
-			return
-		} else if n > 0 {
-			hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgMissItemStatus,
-				Body: common.FullItemStatusStruct{
-					StationId:             stationId,
-					RowIdItemStatusStruct: statusLog,
-				}}, nil)
-		}
+		events = append(events, db.IngestStatusEvent{
+			StationID: stationId,
+			ItemName:  statusLog.ItemName,
+			ChangedAt: statusLog.ChangedAt.ToTime(),
+			Status:    statusLog.Status,
+		})
+	}
+	res, err := db.Ingest(nil, events, nil, nil)
+	if err != nil {
+		slog.Error("Failed to save item status logs", "station_id", stationId, "error", err)
+		return
+	}
+
+	for _, ev := range res.StatusEvents {
+		hub.Publish(BrokerConfig, SendMsgStruct{
+			Type: kMsgMissItemStatus,
+			Body: common.FullItemStatusStruct{
+				StationId: ev.StationID,
+				RowIdItemStatusStruct: common.RowIdItemStatusStruct{
+					RowId: ev.Seq,
+					ItemStatusStruct: common.ItemStatusStruct{
+						ItemName:           ev.ItemName,
+						StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
+					},
+				},
+			},
+		}, nil)
+		hub.Publish(BrokerStatusEvent, SendMsgStruct{
+			Type: kMsgStatusEvent,
+			Body: StatusEventBody{
+				Seq:       ev.Seq,
+				StationId: ev.StationID,
+				ItemName:  ev.ItemName,
+				Status:    ev.Status,
+				Detail:    ev.Detail,
+				ChangedAt: custype.ToUnixMs(ev.ChangedAt),
+			},
+		}, nil)
+	}
+	if feedNotifier != nil && len(res.StatusEvents) > 0 {
+		feedNotifier.Notify()
 	}
 	return true
 }

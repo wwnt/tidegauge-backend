@@ -19,8 +19,8 @@ func GetUpstreams() ([]Upstream, error) {
 	}, `select id, username, password, url from upstreams`)
 }
 
-// EditUpstream 新建（Id==0）或修改上游。修改时 Password 为空表示沿用已保存的密码；
-// 返回时 up.Password 是实际生效的密码，调用方可以直接用它发起同步。
+// EditUpstream inserts (when Id==0) or updates an upstream. Empty Password on update keeps
+// the stored password; u.Password holds the effective password upon return.
 func EditUpstream(up *Upstream) (err error) {
 	if up.Id == 0 {
 		err = TideDB.QueryRow(
@@ -34,8 +34,33 @@ func EditUpstream(up *Upstream) (err error) {
 	return err
 }
 
-// DelUpstream delete this upstream from upstream_stations，and
-// then delete the stations that only belong to this upstream
+// GetUpstreamCursor returns the stored relay log_id and feed cursors for upstreamId.
+func GetUpstreamCursor(upstreamId int) (logID uuid.UUID, hasLogID bool, dataCursor, statusCursor int64, err error) {
+	var rawLogID uuid.NullUUID
+	err = TideDB.QueryRow(
+		`select log_id, data_cursor, status_cursor from upstreams where id = $1`,
+		upstreamId,
+	).Scan(&rawLogID, &dataCursor, &statusCursor)
+	if err != nil {
+		return uuid.Nil, false, 0, 0, err
+	}
+	if rawLogID.Valid {
+		return rawLogID.UUID, true, dataCursor, statusCursor, nil
+	}
+	return uuid.Nil, false, dataCursor, statusCursor, nil
+}
+
+// SetUpstreamCursor updates the stored relay log_id and feed cursors for upstreamId.
+func SetUpstreamCursor(upstreamId int, logID uuid.UUID, dataCursor, statusCursor int64) error {
+	_, err := TideDB.Exec(
+		`update upstreams set log_id = $2, data_cursor = $3, status_cursor = $4 where id = $1`,
+		upstreamId, logID, dataCursor, statusCursor,
+	)
+	return err
+}
+
+// DelUpstream deletes upstream links, deletes upstream stations without other upstreams,
+// and removes the upstream row.
 func DelUpstream(id int) ([]uuid.UUID, error) {
 	tx, err := TideDB.Begin()
 	if err != nil {

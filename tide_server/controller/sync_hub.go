@@ -19,6 +19,7 @@ type SyncHub struct {
 	delayedDataBroker *pubsub.DelayedBroker
 	missingDataBroker *pubsub.Broker
 	statusBroker      *pubsub.Broker
+	statusEventBroker *pubsub.Broker
 	configBroker      *pubsub.Broker
 
 	userManager      auth.UserManager
@@ -34,24 +35,24 @@ func NewSyncHub(
 	delayedDataBroker *pubsub.DelayedBroker,
 	missingDataBroker *pubsub.Broker,
 	statusBroker *pubsub.Broker,
+	statusEventBroker *pubsub.Broker,
 	configBroker *pubsub.Broker,
 	userManager auth.UserManager,
 	permissionLoader auth.Permission,
 ) *SyncHub {
-	h := &SyncHub{
+	return &SyncHub{
 		dataBroker:        dataBroker,
 		delayedDataBroker: delayedDataBroker,
 		missingDataBroker: missingDataBroker,
 		statusBroker:      statusBroker,
+		statusEventBroker: statusEventBroker,
 		configBroker:      configBroker,
 		userManager:       userManager,
 		permissionLoader:  permissionLoader,
 		subscribersByUser: make(map[string]map[*pubsub.Subscriber]int),
 	}
-	return h
 }
 
-// TrackSubscriber registers a subscriber channel for the given user.
 func (h *SyncHub) TrackSubscriber(username string, subscriber *pubsub.Subscriber, connType int) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -61,7 +62,6 @@ func (h *SyncHub) TrackSubscriber(username string, subscriber *pubsub.Subscriber
 	h.subscribersByUser[username][subscriber] = connType
 }
 
-// UntrackSubscriber removes a subscriber channel for the given user.
 func (h *SyncHub) UntrackSubscriber(username string, subscriber *pubsub.Subscriber) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -71,7 +71,6 @@ func (h *SyncHub) UntrackSubscriber(username string, subscriber *pubsub.Subscrib
 	}
 }
 
-// DisconnectUser cancels all matching connections for a user.
 func (h *SyncHub) DisconnectUser(username string, connTypeMask int) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -82,7 +81,6 @@ func (h *SyncHub) DisconnectUser(username string, connTypeMask int) {
 	}
 }
 
-// DisconnectAll cancels all matching connections for all users.
 func (h *SyncHub) DisconnectAll(connTypeMask int) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -95,10 +93,6 @@ func (h *SyncHub) DisconnectAll(connTypeMask int) {
 	}
 }
 
-// UpdatePermissions handles a permission change for a user.
-// - WebBrowser connections: limit topic scope
-// - SyncData connections: cancel (reconnect will pick up new permissions)
-// - SyncConfig connections: send updated available items
 func (h *SyncHub) UpdatePermissions(username string, userPermissions map[uuid.UUID][]string) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -145,8 +139,6 @@ func (h *SyncHub) UpdatePermissions(username string, userPermissions map[uuid.UU
 	}
 }
 
-// BroadcastAvailableChange sends updated available items to all SyncConfig connections,
-// filtered by each user's permissions.
 func (h *SyncHub) BroadcastAvailableChange(availableItemsByStation map[uuid.UUID][]string) {
 	h.subscribersMu.Lock()
 	defer h.subscribersMu.Unlock()
@@ -199,14 +191,12 @@ func (h *SyncHub) BroadcastAvailableChange(availableItemsByStation map[uuid.UUID
 	}
 }
 
-// BroadcastAddItems queries available items from DB, then broadcasts to SyncConfig connections.
 func (h *SyncHub) BroadcastAddItems() {
 	availableItems, err := db.GetAvailableItems()
 	if err != nil {
 		slog.Error("Failed to get available items", "error", err)
 		return
 	}
-	// Convert []common.StationItemStruct to map[uuid.UUID][]string
 	availableItemsByStation := make(map[uuid.UUID][]string)
 	for _, stationItem := range availableItems {
 		availableItemsByStation[stationItem.StationId] = append(availableItemsByStation[stationItem.StationId], stationItem.ItemName)
@@ -214,9 +204,6 @@ func (h *SyncHub) BroadcastAddItems() {
 	h.BroadcastAvailableChange(availableItemsByStation)
 }
 
-// NewSubscriber creates a subscriber with a background drain goroutine.
-// Use for callers that need the subscriber (e.g. dynamic topic changes in DataWebsocket).
-// The caller is responsible for Subscribe/Unsubscribe lifecycle management.
 func (h *SyncHub) NewSubscriber(ctx context.Context, cancel context.CancelFunc, writeMessage func(any) error) *pubsub.Subscriber {
 	subscriber := pubsub.NewSubscriber(1000, cancel)
 	go func() {
@@ -245,6 +232,7 @@ const (
 	BrokerData BrokerKind = iota
 	BrokerMissingData
 	BrokerStatus
+	BrokerStatusEvent
 	BrokerConfig
 )
 
@@ -256,6 +244,8 @@ func (h *SyncHub) brokerByKind(kind BrokerKind) *pubsub.Broker {
 		return h.missingDataBroker
 	case BrokerStatus:
 		return h.statusBroker
+	case BrokerStatusEvent:
+		return h.statusEventBroker
 	case BrokerConfig:
 		return h.configBroker
 	default:
@@ -263,7 +253,6 @@ func (h *SyncHub) brokerByKind(kind BrokerKind) *pubsub.Broker {
 	}
 }
 
-// Publish sends a message through the selected broker.
 func (h *SyncHub) Publish(kind BrokerKind, message any, topic any) {
 	broker := h.brokerByKind(kind)
 	if broker == nil {
@@ -272,12 +261,10 @@ func (h *SyncHub) Publish(kind BrokerKind, message any, topic any) {
 	broker.Publish(message, topic)
 }
 
-// PublishDelayedData publishes a delayed data message.
 func (h *SyncHub) PublishDelayedData(message any, topic any) {
 	h.delayedDataBroker.Publish(message, topic)
 }
 
-// Subscribe registers a subscriber on the selected broker.
 func (h *SyncHub) Subscribe(kind BrokerKind, subscriber *pubsub.Subscriber, topics pubsub.TopicSet) {
 	broker := h.brokerByKind(kind)
 	if broker == nil {
@@ -286,7 +273,6 @@ func (h *SyncHub) Subscribe(kind BrokerKind, subscriber *pubsub.Subscriber, topi
 	broker.Subscribe(subscriber, topics)
 }
 
-// Unsubscribe removes a subscriber from the selected broker.
 func (h *SyncHub) Unsubscribe(kind BrokerKind, subscriber *pubsub.Subscriber) {
 	broker := h.brokerByKind(kind)
 	if broker == nil {

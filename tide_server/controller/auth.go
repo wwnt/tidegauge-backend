@@ -121,6 +121,9 @@ func EditUser(w http.ResponseWriter, r *http.Request) {
 			// 已打开的 WebSocket/同步连接是按旧角色放行的，只收窄订阅范围不够——
 			// 被降级的管理员仍可在旧连接上重新订阅任意数据。
 			hub.DisconnectUser(reqUser.Username, connTypeAny)
+			if reqUserPre.Role != reqUser.Role {
+				bumpConfigAndNotify()
+			}
 		}
 	case errors.Is(err, auth.ErrUserNotFound):
 		if err = userManager.AddUser(reqUser); err != nil {
@@ -158,6 +161,7 @@ func DelUser(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			hub.DisconnectUser(username, connTypeAny)
+			bumpConfigAndNotify()
 			go mailDelUser(user.Username, user.Email)
 		}
 	}
@@ -319,6 +323,7 @@ func EditPermission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hub.UpdatePermissions(params.Username, params.Permissions)
+	bumpConfigAndNotify()
 	writeOK(w)
 }
 
@@ -399,6 +404,7 @@ func DelUpstream(w http.ResponseWriter, r *http.Request) {
 	for _, stationId := range stationIds {
 		hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgDelUpstreamStation, Body: stationId}, nil)
 	}
+	bumpConfigAndNotify()
 	if value, ok := recvConnections.LoadAndDelete(id); ok {
 		value.(*upstreamSyncState).cancel()
 	}

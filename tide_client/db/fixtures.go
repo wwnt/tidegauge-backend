@@ -1,9 +1,10 @@
 package db
 
 import (
-	"fmt"
-
 	"tide/common"
+	"tide/internal/syncwire"
+
+	"github.com/google/uuid"
 )
 
 // 本文件是 db 和 controller 两个包的测试共用的固定数据。它不能放进 _test.go
@@ -11,61 +12,41 @@ import (
 // 链接进正式程序。
 
 var (
-	StatusLogs = []common.RowIdItemStatusStruct{
-		{
-			RowId: 1,
-			ItemStatusStruct: common.ItemStatusStruct{
-				ItemName:           "item1",
-				StatusChangeStruct: common.StatusChangeStruct{Status: common.Normal, ChangedAt: 1100},
-			},
-		},
-		{
-			RowId: 2,
-			ItemStatusStruct: common.ItemStatusStruct{
-				ItemName:           "item2",
-				StatusChangeStruct: common.StatusChangeStruct{Status: common.Abnormal, ChangedAt: 1200},
-			},
-		},
+	SeedColumns = []syncwire.DataColumn{
+		{ItemName: "item1", Timestamps: []int64{1100}, Values: []float64{1}},
+		{ItemName: "item2", Timestamps: []int64{1100}, Values: []float64{1}},
 	}
-	DataHis = []common.ItemNameDataTimeStruct{
-		{
-			ItemName:       "item1",
-			DataTimeStruct: common.DataTimeStruct{Value: 1, Millisecond: 1100},
-		},
-		{
-			ItemName:       "item2",
-			DataTimeStruct: common.DataTimeStruct{Value: 1, Millisecond: 1100},
-		},
+	SeedStatusEvents = []syncwire.StatusEvent{
+		{ItemName: "item1", ChangedAt: 1100, Status: common.Normal},
+		{ItemName: "item2", ChangedAt: 1200, Status: common.Abnormal, Detail: "timeout"},
 	}
 )
 
-// ResetFixtures 清空测试库，并重新写入 StatusLogs 和 DataHis。
+// ResetFixtures 清空测试库，重新初始化 sync_state，并写入默认测试样本。
 func ResetFixtures() error {
 	_, err := db.Exec(`
-delete from item_status_log where true;
-drop table if exists item1;
-drop table if exists item2;
-`)
+		delete from item_data;
+		delete from status_events;
+		delete from items;
+		delete from sync_state;
+	`)
 	if err != nil {
 		return err
 	}
-
-	for _, statusLog := range StatusLogs {
-		rowId, err := SaveItemStatusLog(statusLog.ItemName, statusLog.Status, statusLog.ChangedAt.ToInt64())
-		if err != nil {
-			return err
-		}
-		if rowId != statusLog.RowId {
-			return fmt.Errorf("status log fixture %q got row id %d, want %d", statusLog.ItemName, rowId, statusLog.RowId)
-		}
+	if _, err = db.Exec(`insert into sync_state(id, client_log_id) values (1, ?)`, uuid.NewString()); err != nil {
+		return err
 	}
-	for _, data := range DataHis {
-		if err = MakeSureTableExist(data.ItemName); err != nil {
-			return err
-		}
-		if err = SaveData(data.ItemName, data.Value, data.Millisecond.ToInt64()); err != nil {
-			return err
-		}
+	if err = EnsureItems([]string{"item1", "item2"}, nil); err != nil {
+		return err
+	}
+
+	v1 := 1.0
+	if _, err = RecordRound([]Sample{
+		{ItemName: "item1", RecordedAt: 1100, Value: &v1},
+		{ItemName: "item2", RecordedAt: 1100, Value: &v1},
+		{ItemName: "item2", RecordedAt: 1200, Value: nil, Detail: "timeout"},
+	}); err != nil {
+		return err
 	}
 	return nil
 }

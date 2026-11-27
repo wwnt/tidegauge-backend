@@ -67,6 +67,9 @@ func (s *dbSuite) SetupTest() {
 
 func seedData(t *testing.T) {
 	_, err := TideDB.Exec(`
+truncate table item_data restart identity cascade;
+truncate table status_events restart identity cascade;
+truncate table sync_state restart identity cascade;
 truncate table devices restart identity cascade;
 truncate table device_record restart identity cascade;
 truncate table upstreams restart identity cascade;
@@ -75,10 +78,9 @@ truncate table permissions_item_data restart identity cascade;
 truncate table items restart identity cascade;
 truncate table stations restart identity cascade;
 truncate table permissions_camera_status restart identity cascade;
-truncate table item_status_log restart identity cascade;
-truncate table rpi_status_log restart identity cascade;
-drop table if exists item1 cascade;
 `)
+	require.NoError(t, err)
+	_, err = EnsureSyncState()
 	require.NoError(t, err)
 
 	station1 = Station{
@@ -118,6 +120,10 @@ drop table if exists item1 cascade;
 	}
 	err = EditItem(item1)
 	require.NoError(t, err)
+	items1, err := GetItems(station1.Id)
+	require.NoError(t, err)
+	require.Len(t, items1, 1)
+	item1 = items1[0]
 
 	n, err := SyncStationCannotEdit(station1.Id, station1.Cameras)
 	require.NoError(t, err)
@@ -174,11 +180,16 @@ drop table if exists item1 cascade;
 	require.EqualValues(t, 1, n)
 
 	upstream1Item1 = item1
+	upstream1Item1.Id = 0
 	upstream1Item1.StationId = upstream1Station1.Id
 	upstream1Item1.Available = false
 	n, err = SyncItem(upstream1Item1)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
+	upItems, err := GetItems(upstream1Station1.Id)
+	require.NoError(t, err)
+	require.Len(t, upItems, 1)
+	upstream1Item1 = upItems[0]
 
 	upstream1DeviceRecord1 = DeviceRecord{
 		Id:         uuid.New(),
@@ -236,4 +247,7 @@ drop table if exists item1 cascade;
 		require.NoError(t, err)
 		require.EqualValues(t, 1, n)
 	}
+	items1, err = GetItems(station1.Id)
+	require.NoError(t, err)
+	item1 = items1[0]
 }

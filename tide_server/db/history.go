@@ -3,91 +3,131 @@ package db
 import (
 	"database/sql"
 	"errors"
-	"tide/common"
-	"tide/pkg/custype"
 	"time"
 
+	"tide/common"
+	"tide/pkg/custype"
+
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// GetItemsLatest fills itemsLatest with the latest recorded_at timestamp for each requested item name.
 func GetItemsLatest(stationId uuid.UUID, itemsLatest common.StringMsecMap) error {
-	var t sql.NullTime
-	for itemName := range itemsLatest {
-		if common.ContainsIllegalCharacter(itemName) {
-			return errors.New("evil table name: " + itemName)
-		}
-		err := TideDB.QueryRow("select"+" max(timestamp) from "+itemName+" where station_id=$1", stationId).Scan(&t)
-		if err != nil {
-			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "42P01" {
-				// relation Table does not exist
-				continue
-			}
+	if len(itemsLatest) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(itemsLatest))
+	for name := range itemsLatest {
+		names = append(names, name)
+	}
+	rows, err := TideDB.Query(`
+		select i.name,
+		       (select d.recorded_at from item_data d where d.item_id = i.id order by d.recorded_at desc limit 1)
+		  from items i
+		 where i.station_id = $1
+		   and i.name = any($2::varchar[])`,
+		stationId, names,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			name string
+			t    sql.NullTime
+		)
+		if err = rows.Scan(&name, &t); err != nil {
 			return err
 		}
 		if t.Valid {
-			itemsLatest[itemName] = custype.ToUnixMs(t.Time)
+			itemsLatest[name] = custype.ToUnixMs(t.Time)
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
+// GetDataHistory queries item_data for (stationId, itemName) over (start, end).
+// When start == 0 && end == 0, it returns the single latest point if available.
 func GetDataHistory(stationId uuid.UUID, itemName string, start, end custype.UnixMs) ([]common.DataTimeStruct, error) {
-	if common.ContainsIllegalCharacter(itemName) {
-		return nil, errors.New("Table name contains illegal characters: " + itemName)
+	scan := func(rows *sql.Rows, d *common.DataTimeStruct) error {
+		return rows.Scan(&d.Millisecond, &d.Value)
 	}
-	var (
-		err error
-		d   common.DataTimeStruct
-		ds  []common.DataTimeStruct
-	)
 	if start == 0 && end == 0 {
-		err = TideDB.QueryRow("select"+" timestamp, value from "+itemName+" where station_id=$1 order by timestamp desc limit 1", stationId).Scan(&d.Millisecond, &d.Value)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				err = nil
-			}
-			return ds, err
-		}
-		ds = append(ds, d)
-	} else {
-		var rows *sql.Rows
-		if end == 0 {
-			rows, err = TideDB.Query("select"+" timestamp, value from "+itemName+" where station_id=$1 and timestamp>$2 order by timestamp", stationId, start)
-		} else {
-			rows, err = TideDB.Query("select"+" timestamp, value from "+itemName+" where station_id=$1 and timestamp>$2 and timestamp<$3 order by timestamp", stationId, start, end)
-		}
-		if err != nil {
-			return ds, err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			err = rows.Scan(&d.Millisecond, &d.Value)
-			if err != nil {
-				return nil, err
-			}
-			ds = append(ds, d)
-		}
-		if err = rows.Err(); err != nil {
-			return ds, err
-		}
+		return queryAll(TideDB, scan, `
+			select d.recorded_at, d.value
+			  from item_data d
+			  join items i on i.id = d.item_id
+			 where i.station_id = $1 and i.name = $2
+			 order by d.recorded_at desc
+			 limit 1`, stationId, itemName)
 	}
-	return ds, err
+	if end == 0 {
+		return queryAll(TideDB, scan, `
+			select d.recorded_at, d.value
+			  from item_data d
+			  join items i on i.id = d.item_id
+			 where i.station_id = $1 and i.name = $2 and d.recorded_at > $3
+			 order by d.recorded_at`, stationId, itemName, start)
+	}
+	return queryAll(TideDB, scan, `
+		select d.recorded_at, d.value
+		  from item_data d
+		  join items i on i.id = d.item_id
+		 where i.station_id = $1 and i.name = $2 and d.recorded_at > $3 and d.recorded_at < $4
+		 order by d.recorded_at`, stationId, itemName, start, end)
 }
 
-func SaveDataHistory(stationId uuid.UUID, itemName string, itemValue float64, tm time.Time) (int64, error) {
-	if common.ContainsIllegalCharacter(itemName) {
-		return 0, errors.New("Table name contains illegal characters: " + itemName)
+// GetDataHistoryByItemID queries item_data directly by numeric item ID.
+func GetDataHistoryByItemID(itemID int, start, end custype.UnixMs) ([]common.DataTimeStruct, error) {
+	scan := func(rows *sql.Rows, d *common.DataTimeStruct) error {
+		return rows.Scan(&d.Millisecond, &d.Value)
 	}
-	res, err := TideDB.Exec("insert"+" into "+itemName+" (station_id, value, timestamp) VALUES ($1,$2,$3) on conflict do nothing", stationId, itemValue, tm)
-	return checkResult(res, err)
+	if start == 0 && end == 0 {
+		return queryAll(TideDB, scan, `
+			select recorded_at, value
+			  from item_data
+			 where item_id = $1
+			 order by recorded_at desc
+			 limit 1`, itemID)
+	}
+	if end == 0 {
+		return queryAll(TideDB, scan, `
+			select recorded_at, value
+			  from item_data
+			 where item_id = $1 and recorded_at > $2
+			 order by recorded_at`, itemID, start)
+	}
+	return queryAll(TideDB, scan, `
+		select recorded_at, value
+		  from item_data
+		 where item_id = $1 and recorded_at > $2 and recorded_at < $3
+		 order by recorded_at`, itemID, start, end)
+}
+
+// SaveDataHistory persists a single sample point via the unified Ingest path.
+func SaveDataHistory(stationId uuid.UUID, itemName string, itemValue float64, tm time.Time) (int64, error) {
+	res, err := Ingest([]IngestPoint{{
+		StationID:  stationId,
+		ItemName:   itemName,
+		RecordedAt: tm,
+		Value:      itemValue,
+	}}, nil, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(res.DataPoints)), nil
 }
 
 func GetLatestDataTime(stationId uuid.UUID, itemName string) (ts custype.UnixMs, err error) {
-	if common.ContainsIllegalCharacter(itemName) {
-		return 0, errors.New("Table name contains illegal characters: " + itemName)
-	}
-	err = TideDB.QueryRow("select"+" timestamp from "+itemName+" where station_id=$1 order by timestamp desc limit 1", stationId).Scan(&ts)
+	err = TideDB.QueryRow(`
+		select d.recorded_at
+		  from item_data d
+		  join items i on i.id = d.item_id
+		 where i.station_id = $1 and i.name = $2
+		 order by d.recorded_at desc
+		 limit 1`, stationId, itemName).Scan(&ts)
 	if err != nil && errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

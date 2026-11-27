@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+
 	"tide/common"
 	"tide/pkg/custype"
 
@@ -23,13 +24,28 @@ type Station struct {
 	Upstream        bool            `json:"upstream"`
 }
 
-// ErrStationIdentifierExists 表示新建本地站点时 identifier 已被另一个未删除的本地站点占用。
+// ErrStationIdentifierExists indicates that a non-deleted local station already uses identifier.
 var ErrStationIdentifierExists = errors.New("already has the same identifier")
 
 func GetLocalStationIdByIdentifier(identifier string) (uuid.UUID, error) {
 	var stationId uuid.UUID
 	err := TideDB.QueryRow(`select id from stations where identifier=$1 and upstream=false and deleted_at is null`, identifier).Scan(&stationId)
 	return stationId, err
+}
+
+// GetLocalStationAuthByIdentifier returns a local station's ID and optional sync_token.
+func GetLocalStationAuthByIdentifier(identifier string) (stationId uuid.UUID, syncToken string, err error) {
+	err = TideDB.QueryRow(
+		`select id, sync_token from stations where identifier=$1 and upstream=false and deleted_at is null`,
+		identifier,
+	).Scan(&stationId, &syncToken)
+	return stationId, syncToken, err
+}
+
+// SetStationSyncToken updates the station-sync bearer token for a local station.
+func SetStationSyncToken(stationID uuid.UUID, token string) error {
+	_, err := TideDB.Exec(`update stations set sync_token=$2 where id=$1 and upstream=false`, stationID, token)
+	return err
 }
 
 func GetStations() ([]Station, error) {
@@ -78,12 +94,9 @@ func EditStation(s *Station) (err error) {
 	return tx.Commit()
 }
 
-// SyncStation 按上游发来的内容新建或更新一个上游站点，并登记它与该上游的关系。
-//
-// 站点 id 来自上游的消息。如果它与一个正在使用的本地站点（upstream=false 且未删除）
-// 相同——例如两台服务器互为上游时，本机的站点会被对端原样发回来——本函数什么都不做：
-// 既不把本地站点改成上游站点（那样它自己的采集端会被拒之门外，之后删除上游还会把它
-// 连同数据一起删掉），也不登记关联。
+// SyncStation creates or updates an upstream station and registers its link in upstream_stations.
+// Local active stations (upstream=false and deleted_at is null) are left untouched to avoid
+// mutual-upstream loops taking over a local station.
 func SyncStation(upstreamId int, s Station) (int64, error) {
 	tx, err := TideDB.Begin()
 	if err != nil {
@@ -92,9 +105,9 @@ func SyncStation(upstreamId int, s Station) (int64, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.Exec(`insert into stations(id,identifier,name,location,upstream) VALUES ($1,$2,$3,coalesce($4,'null'::jsonb),true) on conflict (id)
-do update set location=excluded.location, upstream=true, deleted_at=null
+do update set identifier=excluded.identifier, name=excluded.name, location=excluded.location, upstream=true, deleted_at=null
 where (stations.upstream=true or stations.deleted_at is not null)
-  and (stations.location!=excluded.location or stations.upstream!=true or stations.deleted_at is not null)`,
+  and (stations.identifier!=excluded.identifier or stations.name!=excluded.name or stations.location!=excluded.location or stations.upstream!=true or stations.deleted_at is not null)`,
 		s.Id, s.Identifier, s.Name, s.Location)
 	n, err := checkResult(res, err)
 	if err != nil {
@@ -110,7 +123,7 @@ select $1, id from stations where id=$2 and upstream=true on conflict do nothing
 }
 
 func SyncStationCannotEdit(id uuid.UUID, cameras json.RawMessage) (int64, error) {
-	res, err := TideDB.Exec("update stations set cameras=$2 where id=$1 and (cameras!=$2)", id, cameras)
+	res, err := TideDB.Exec("update stations set cameras=coalesce($2,'null'::jsonb) where id=$1 and (cameras!=coalesce($2,'null'::jsonb))", id, cameras)
 	return checkResult(res, err)
 }
 
@@ -127,28 +140,23 @@ func DelLocalStation(id uuid.UUID) (int64, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	n, err := checkResult(
-		tx.Exec("update stations set deleted_at=now() where id = $1 and upstream=false", id),
+		tx.Exec("update stations set deleted_at=now() where id = $1 and upstream=false and deleted_at is null", id),
 	)
 	if err != nil || n == 0 {
 		return n, err
 	}
-	if _, err = tx.Exec("delete from items   where station_id = $1", id); err != nil {
+	if _, err = tx.Exec("update items set deleted_at=now(), device_name=null, available='' where station_id = $1 and deleted_at is null", id); err != nil {
 		return 0, err
 	}
 	if _, err = tx.Exec("delete from devices where station_id = $1", id); err != nil {
-		return 0, err
-	}
-	if _, err = tx.Exec("delete from item_status_log where station_id = $1", id); err != nil {
 		return 0, err
 	}
 	err = tx.Commit()
 	return n, err
 }
 
-// DelUpstreamStation delete this station from upstream_stations, and if it does not belong to any other upstream, delete it completely
-//
-// 只会删除 upstream=true 的站点（与 DelUpstream 的条件一致）：stationId 来自上游发来的
-// 消息，不能让一条带着本地站点 UUID 的删除事件把本地站点连同设备、数据项和状态日志级联删掉。
+// DelUpstreamStation removes stationId from upstream_stations and deletes the station
+// if it is marked upstream=true and has no remaining upstreams.
 func DelUpstreamStation(upstreamId int, stationId uuid.UUID) (int64, error) {
 	tx, err := TideDB.Begin()
 	if err != nil {

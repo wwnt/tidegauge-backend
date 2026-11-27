@@ -12,12 +12,17 @@ func (s *dbSuite) TestGetDataHistory() {
 	got, err := GetDataHistory(station1.Id, item1.Name, 0, 3)
 	s.Require().NoError(err)
 	s.Equal(data, got)
+
+	gotByID, err := GetDataHistoryByItemID(item1.Id, 0, 3)
+	s.Require().NoError(err)
+	s.Equal(data, gotByID)
 }
 
 func (s *dbSuite) TestGetItemsLatest() {
 	itemsLatest := map[string]custype.UnixMs{item1.Name: 0}
 	err := GetItemsLatest(station1.Id, itemsLatest)
 	s.Require().NoError(err)
+	s.Equal(custype.UnixMs(2), itemsLatest[item1.Name])
 }
 
 func (s *dbSuite) TestGetLatestDataTime() {

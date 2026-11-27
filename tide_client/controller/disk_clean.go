@@ -6,9 +6,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
+
 	"tide/tide_client/db"
 	"tide/tide_client/global"
-	"time"
 )
 
 const minDiskThreshold = 128 * 1024 * 1024
@@ -23,11 +24,8 @@ func CheckFtpConfig(ftp global.Ftp) (bool, error) {
 	return true, nil
 }
 
-// scheduleRemoveOutdatedData 装订磁盘与数据库的保留期清理：启动即跑一次，之后每日一次。
-// dataItemNames 是本站全部数据项（即 SQLite 数据表名）。
-func scheduleRemoveOutdatedData(dataItemNames []string) {
-	// db.hold_days 缺省为 0 时 cutoff 就是"现在"，每次清理都会删光全部数据和状态日志；
-	// 与 FTP 的 hold_days 一样在启动时拒绝，而不是悄悄清库。
+// scheduleRemoveOutdatedData schedules retention cleanup on startup and once daily.
+func scheduleRemoveOutdatedData() {
 	if global.Config.Db.HoldDays < 1 {
 		slog.Error("Invalid config: db.hold_days must be >= 1", "hold_days", global.Config.Db.HoldDays)
 		os.Exit(1)
@@ -44,9 +42,7 @@ func scheduleRemoveOutdatedData(dataItemNames []string) {
 			validFtps = append(validFtps, ftp)
 		}
 	}
-	// data.db 所在盘也在监控范围内：时序数据与状态日志是主要的磁盘增长源，
-	// 而纯数据站（未配置 cameras/gnss）原本没有任何磁盘余量检查。
-	// 相对路径的 DSN 得到 "."，即进程工作目录。
+
 	dbDir, dbDirOk := db.PathFromDSN(global.Config.Db.Dsn)
 	if !dbDirOk {
 		slog.Warn("Database directory unknown, free-space check for data.db is disabled", "dsn", global.Config.Db.Dsn)
@@ -56,7 +52,6 @@ func scheduleRemoveOutdatedData(dataItemNames []string) {
 		for _, ftp := range validFtps {
 			cleanDir(ftp.Path, 1, 0, time.Now().Add(-time.Duration(ftp.HoldDays)*24*time.Hour))
 		}
-		// Check free disk space
 		for _, ftp := range validFtps {
 			if avail, err := CheckDiskSpace(ftp.Path); err != nil {
 				slog.Error("Failed to check disk space", "path", ftp.Path, "error", err)
@@ -69,20 +64,33 @@ func scheduleRemoveOutdatedData(dataItemNames []string) {
 				os.Exit(1)
 			}
 		}
+		var dbAvailMB uint64
 		if dbDirOk {
-			if avail, err := CheckDiskSpace(dbDir); err != nil {
+			avail, err := CheckDiskSpace(dbDir)
+			if err != nil {
 				slog.Error("Failed to check disk space", "path", dbDir, "error", err)
 				os.Exit(1)
-			} else if avail < minDiskThreshold {
+			}
+			dbAvailMB = avail / (1024 * 1024)
+			if avail < minDiskThreshold {
 				slog.Error("Insufficient disk space",
 					"path", dbDir,
-					"available_mb", avail/(1024*1024),
+					"available_mb", dbAvailMB,
 					"threshold_mb", minDiskThreshold/(1024*1024))
 				os.Exit(1)
 			}
 		}
-		if err := db.CleanDBData(time.Now().Add(-time.Duration(global.Config.Db.HoldDays)*24*time.Hour).UnixMilli(), dataItemNames); err != nil {
+		cutoffMs := time.Now().Add(-time.Duration(global.Config.Db.HoldDays) * 24 * time.Hour).UnixMilli()
+		delData, delStatus, err := db.CleanOutdated(cutoffMs)
+		if err != nil {
 			slog.Error("Failed to clean outdated database data", "error", err)
+		} else {
+			slog.Info("Database cleanup completed",
+				"deleted_data", delData,
+				"deleted_status", delStatus,
+				"hold_days", global.Config.Db.HoldDays,
+				"disk_avail_mb", dbAvailMB,
+			)
 		}
 	}
 	removeOutdatedDataJob()
@@ -133,7 +141,6 @@ func cleanDir(parentPath string, maxDepth int, currentDepth int, cutoffTime time
 	}
 }
 
-// isDirEmpty checks whether dirPath is empty.
 func isDirEmpty(dirPath string) (bool, error) {
 	f, err := os.Open(dirPath)
 	if err != nil {

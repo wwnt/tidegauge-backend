@@ -8,7 +8,7 @@ import (
 	"net/http/pprof"
 	"slices"
 
-	internalsyncv2 "tide/internal/syncv2"
+	"tide/internal/syncwire"
 	"tide/tide_server/auth"
 
 	"github.com/coder/websocket"
@@ -56,10 +56,11 @@ func setupRouter() http.Handler {
 	handle(http.MethodPost, loginPath, Login)
 	handle(http.MethodPost, "/logout", Logout, authMW...)
 
-	// Sync routes.
-	handle(http.MethodPost, syncPath, Sync, validateMiddleware)
-	handle(http.MethodPost, internalsyncv2.StationPath, v2StationHandler.ServeHTTP)
-	handle(http.MethodPost, internalsyncv2.RelayPath, v2RelayHandler.ServeHTTP, validateMiddleware)
+	// Station & Relay sync routes.
+	handle(http.MethodPost, syncwire.StationPath, stationServer.ServeHTTP)
+	handle(http.MethodGet, syncwire.RelayConfigPath, relayServer.ConfigHandler, authMW...)
+	handle(http.MethodGet, syncwire.RelayFeedPath, relayServer.FeedHandler, authMW...)
+	handle(http.MethodPost, syncPath, Sync, validateMiddleware) // Temporary legacy v1 relay compat.
 
 	// Upstream routes.
 	handle(http.MethodGet, "/listUpstream", ListUpstream, adminMW...)
@@ -79,8 +80,10 @@ func setupRouter() http.Handler {
 	handle(http.MethodGet, "/listCameraStatusPermission", ListCameraStatusPermission, authMW...)
 	handle(http.MethodPost, "/editCameraStatusPermission", EditCameraStatusPermission, adminMW...)
 
-	// Data routes.
+	// Data & Status routes.
 	handle(http.MethodGet, "/dataHistory", DataHistory, authMW...)
+	handle(http.MethodGet, "/statusEvents", ListStatusEvents, authMW...)
+	handle(http.MethodGet, "/statusIntervals", ListStatusIntervals, authMW...)
 	handle(http.MethodGet, "/itemStatusLogs", ListItemStatusLogs, authMW...)
 
 	// Station routes.
@@ -101,17 +104,14 @@ func setupRouter() http.Handler {
 
 	registerPprofRoutes(mux, adminMW...)
 
-	// must be setup first
 	return chain(mux, slogLoggerMiddleware, limitRequestBodyMiddleware)
 }
 
-// maxRequestBodyBytes 是普通 JSON/表单请求体的上限。接口里最大的请求体是权限表和
-// 订阅表，远小于 1 MiB；不设上限的话，匿名的 /applyAccount 可以被用来灌任意大的请求体。
 const maxRequestBodyBytes = 1 << 20
 
 func limitRequestBodyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 协议升级请求（/sync、/sync_v2/*、WebSocket）不带请求体，连接会被 Hijack，不要包装。
+		// 协议升级请求（/sync、/sync/station、WebSocket）不带请求体，连接会被 Hijack，不要包装。
 		if r.Body != nil && r.Header.Get("Upgrade") == "" {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
@@ -119,9 +119,6 @@ func limitRequestBodyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// registerPprofRoutes 注册 pprof 调试端点。它们会暴露 goroutine 栈、堆内容和命令行，
-// 且 profile/trace 可由调用方指定时长占用 CPU，所以只对管理员开放
-// （浏览器或 go tool pprof 可以用 ?token=<access_token> 传令牌）。
 func registerPprofRoutes(mux *http.ServeMux, middlewares ...Middleware) {
 	handle := func(pattern string, h http.HandlerFunc) {
 		mux.Handle(pattern, chain(h, middlewares...))
@@ -162,15 +159,11 @@ func attachAuthenticatedUser(r *http.Request, username string) authResult {
 	user, err := userManager.GetUser(username)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserNotFound) {
-			// 令牌有效但用户已被删除。
 			return authResult{StatusCode: http.StatusUnauthorized}
 		}
 		slog.Error("Failed to get user info in request auth", "username", username, "error", err)
 		return authResult{StatusCode: http.StatusInternalServerError}
 	}
-	// 待审批/已禁用的账号（角色 < NormalUser）不能访问任何需要登录的接口。
-	// 必须在这里统一拦截：下游多处用 "role == NormalUser" 区分普通用户和管理员，
-	// 负数角色会落进管理员分支。
 	if user.Role < auth.NormalUser {
 		return authResult{StatusCode: http.StatusForbidden}
 	}
@@ -242,8 +235,6 @@ func validateLiveSnapshotMiddleware(next http.Handler) http.Handler {
 }
 
 func hijackUpgradeConn(w http.ResponseWriter) (net.Conn, error) {
-	// make client's Response.Body implement io.ReadWriteCloser
-	// net/http/response.go: func isProtocolSwitchResponse()
 	w.Header().Set("Upgrade", "websocket")
 	w.Header().Set("Connection", "Upgrade")
 	w.WriteHeader(http.StatusSwitchingProtocols)

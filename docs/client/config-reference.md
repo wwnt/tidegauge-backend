@@ -13,6 +13,7 @@ Related Docs: [tide_client guide](../../tide_client/README.md), [Reverse SSH tun
   * [listen](#listen)
   * [server](#server)
   * [identifier](#identifier)
+  * [token](#token)
   * [db](#db)
     * [db.dsn](#dbdsn)
     * [db.hold_days](#dbhold_days)
@@ -63,11 +64,15 @@ Leave it out to disable the listener.
 
 ## server
 
-Backend server address, data will be uploaded to this server.
+Backend server HTTP base URL including scheme (for example `http://192.168.1.3:7100`). Station sync upgrades over `POST /sync/station`.
 
 ## identifier
 
 There may be multiple tide gauge stations connected to the backend server, so an identifier is needed to distinguish them.
+
+## token
+
+Optional bearer token sent as `Authorization: Bearer <token>` together with `X-Station-Identifier` on `POST /sync/station`. When the matching `stations.sync_token` column on `tide_server` is non-empty, the server validates it before accepting the HTTP Upgrade and rejects mismatches with `401 Unauthorized`.
 
 ## db
 
@@ -100,12 +105,12 @@ The sample configuration defaults to `90`, which is about 3 months.
 The value is required and must be at least `1`; the client refuses to start without it
 (a missing value used to mean "delete everything at every cleanup").
 
-Cleanup runs at startup and daily, deleting expired time-series rows and status logs,
-including rows in data tables left behind by renamed or removed items. The newest
-status-log row of every item is always kept, whatever its age: it is the item's current
-status, and keeping it stops SQLite from reusing row ids that the server has already seen.
-SQLite can
-reuse space freed by deletions for later inserts, so deleting rows does not
+Cleanup runs at startup and daily, deleting expired rows from `item_data` and `status_events`
+whose timestamps are older than `hold_days` **and** whose `seq` has already been
+acknowledged by the server (`seq <= sync_state.acked_*_seq`). Unacknowledged rows are
+never deleted by retention cleanup, so prolonged outages do not lose unsent backlog;
+`items` (which caches each item's current status) and `sync_state` are never pruned.
+SQLite can reuse space freed by deletions for later inserts, so deleting rows does not
 necessarily shrink the database file.
 
 The client does not change the database's `auto_vacuum` setting or execute `VACUUM`

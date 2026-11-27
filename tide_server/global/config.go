@@ -17,10 +17,7 @@ import (
 var Config struct {
 	Debug  bool
 	Listen string `json:"listen"`
-	SyncV2 struct {
-		Enabled bool `json:"enabled"`
-	} `json:"sync_v2"`
-	Tide struct {
+	Tide   struct {
 		Listen string `json:"listen"`
 		Camera struct {
 			Storage             string `json:"storage"`

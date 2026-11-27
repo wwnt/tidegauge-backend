@@ -130,6 +130,9 @@ func truncateDB(t *testing.T) {
 	var err error
 
 	_, err = db.TideDB.Exec(`
+truncate table item_data restart identity cascade;
+truncate table status_events restart identity cascade;
+truncate table sync_state restart identity cascade;
 truncate table devices restart identity cascade;
 truncate table device_record restart identity cascade;
 truncate table upstreams restart identity cascade;
@@ -138,9 +141,8 @@ truncate table permissions_item_data restart identity cascade;
 truncate table items restart identity cascade;
 truncate table stations restart identity cascade;
 truncate table permissions_camera_status restart identity cascade;
-truncate table item_status_log restart identity cascade;
-truncate table rpi_status_log restart identity cascade;
-drop table if exists item1 cascade;
 `)
+	require.NoError(t, err)
+	_, err = db.EnsureSyncState()
 	require.NoError(t, err)
 }

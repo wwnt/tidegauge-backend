@@ -21,7 +21,6 @@ require (
 	github.com/wwnt/modbus v0.1.1
 	go.bug.st/serial v1.6.4
 	golang.org/x/crypto v0.58.0
-	google.golang.org/protobuf v1.36.11
 	periph.io/x/conn/v3 v3.7.3
 	periph.io/x/devices/v3 v3.7.4
 	periph.io/x/host/v3 v3.8.5

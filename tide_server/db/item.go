@@ -2,8 +2,8 @@ package db
 
 import (
 	"database/sql"
-	"errors"
 	"strconv"
+
 	"tide/common"
 	"tide/pkg/custype"
 
@@ -11,6 +11,7 @@ import (
 )
 
 type Item struct {
+	Id              int            `json:"id"`
 	StationId       uuid.UUID      `json:"station_id" binding:"required"`
 	Name            string         `json:"name" binding:"max=20"`
 	Type            string         `json:"type"`
@@ -20,78 +21,97 @@ type Item struct {
 	Available       bool           `json:"available"`
 }
 
+func nullIfEmpty(s string) sql.NullString {
+	return sql.NullString{String: s, Valid: s != ""}
+}
+
 func GetItems(stationId uuid.UUID) ([]Item, error) {
 	scan := func(rows *sql.Rows, i *Item) error {
-		return rows.Scan(&i.StationId, &i.Name, &i.Type, &i.DeviceName, &i.Status, &i.StatusChangedAt, &i.Available)
+		return rows.Scan(&i.Id, &i.StationId, &i.Name, &i.Type, &i.DeviceName, &i.Status, &i.StatusChangedAt, &i.Available)
 	}
 	if stationId == uuid.Nil {
-		return queryAll(TideDB, scan, `select station_id, name, type ,device_name, status, status_changed_at, available!='' from items`)
+		return queryAll(TideDB, scan,
+			`select id, station_id, name, type, coalesce(device_name, ''), status, status_changed_at, available!=''
+			   from items
+			  where deleted_at is null`)
 	}
-	return queryAll(TideDB, scan, `select station_id, name, type ,device_name, status, status_changed_at, available!='' from items where station_id=$1`, stationId)
+	return queryAll(TideDB, scan,
+		`select id, station_id, name, type, coalesce(device_name, ''), status, status_changed_at, available!=''
+		   from items
+		  where station_id=$1 and deleted_at is null`, stationId)
 }
 
-func MakeSureTableExist(name string) (err error) {
-	if common.ContainsIllegalCharacter(name) {
-		return errors.New("Table name contains illegal characters: " + name)
-	}
-	var n int
-	err = TideDB.QueryRow("select count(to_regclass($1))", name).Scan(&n)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		_, err = TideDB.Exec(`create table ` + name + `
-(
-    station_id uuid             not null,
-    value      double precision not null,
-    timestamp  timestamptz      not null
-);
-create unique index on ` + name + ` (station_id, timestamp);`)
-		return err
-	}
-	return nil
+// GetItemByID returns an item by its numeric ID, including soft-deleted historical items.
+func GetItemByID(id int) (Item, error) {
+	var i Item
+	err := TideDB.QueryRow(
+		`select id, station_id, name, type, coalesce(device_name, ''), status, status_changed_at, available!=''
+		   from items where id = $1`, id,
+	).Scan(&i.Id, &i.StationId, &i.Name, &i.Type, &i.DeviceName, &i.Status, &i.StatusChangedAt, &i.Available)
+	return i, err
 }
 
-func EditItem(i Item) (err error) {
-	if err = MakeSureTableExist(i.Name); err != nil {
-		return err
-	}
-	tx, err := TideDB.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	_, err = tx.Exec(`with latestStatus as ((select status, changed_at from item_status_log where station_id = $1 and item_name = $2 order by row_id desc limit 1)
-union (select '', 'epoch'::timestamptz) order by changed_at desc limit 1)
-insert into items(station_id, name, type, device_name, available, status, status_changed_at) values
-($1,$2,$3,$4,hstore('0', NULL),(select latestStatus.status from latestStatus), (select latestStatus.changed_at from latestStatus))
-on conflict (station_id,name) do update
-set type = excluded.type, device_name = excluded.device_name`, i.StationId, i.Name, i.Type, i.DeviceName)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+func EditItem(i Item) error {
+	_, err := TideDB.Exec(`
+		with latestStatus as (
+			(select status, changed_at
+			   from status_events
+			  where station_id = $1 and item_name = $2
+			  order by changed_at desc, seq desc limit 1)
+			union all
+			(select ''::varchar, 'epoch'::timestamptz)
+			order by changed_at desc limit 1
+		)
+		insert into items(station_id, name, type, device_name, available, status, status_changed_at, deleted_at)
+		values ($1, $2, $3, $4, hstore('0', NULL), (select status from latestStatus), (select changed_at from latestStatus), null)
+		on conflict (station_id, name) do update
+		   set type = excluded.type,
+		       device_name = excluded.device_name,
+		       available = hstore('0', NULL),
+		       deleted_at = null`,
+		i.StationId, i.Name, i.Type, nullIfEmpty(i.DeviceName),
+	)
+	return err
 }
 
 func SyncItem(i Item) (int64, error) {
-	res, err := TideDB.Exec(`with latestStatus as ((select status, changed_at from item_status_log where station_id = $1 and item_name = $2 order by row_id desc limit 1)
-union (select '', 'epoch'::timestamptz) order by changed_at desc limit 1)
-insert into items(station_id, name, type, device_name, status, status_changed_at) values
-($1,$2,$3,$4,(select latestStatus.status from latestStatus), (select latestStatus.changed_at from latestStatus))
-on conflict (station_id,name) do update
-set type = excluded.type, device_name = excluded.device_name
-where items.type != $3 or items.device_name != $4`, i.StationId, i.Name, i.Type, i.DeviceName)
+	res, err := TideDB.Exec(`
+		with latestStatus as (
+			(select status, changed_at
+			   from status_events
+			  where station_id = $1 and item_name = $2
+			  order by changed_at desc, seq desc limit 1)
+			union all
+			(select ''::varchar, 'epoch'::timestamptz)
+			order by changed_at desc limit 1
+		)
+		insert into items(station_id, name, type, device_name, status, status_changed_at, deleted_at)
+		values ($1, $2, $3, $4, (select status from latestStatus), (select changed_at from latestStatus), null)
+		on conflict (station_id, name) do update
+		   set type = excluded.type,
+		       device_name = excluded.device_name,
+		       deleted_at = null
+		 where items.type != excluded.type
+		    or items.device_name is distinct from excluded.device_name
+		    or items.deleted_at is not null`,
+		i.StationId, i.Name, i.Type, nullIfEmpty(i.DeviceName),
+	)
 	return checkResult(res, err)
 }
 
+// DelItem soft-deletes an item so historical item_data rows referencing items(id) remain intact.
 func DelItem(stationId uuid.UUID, name string) (int64, error) {
-	res, err := TideDB.Exec(`delete from items where station_id=$1 and name=$2`, stationId, name)
+	res, err := TideDB.Exec(
+		`update items
+		    set deleted_at = now(), device_name = null, available = ''
+		  where station_id=$1 and name=$2 and deleted_at is null`,
+		stationId, name,
+	)
 	return checkResult(res, err)
 }
 
 func GetAvailableItems() ([]common.StationItemStruct, error) {
-	return queryAll(TideDB, scanStationItem, `select station_id, name from items where available != ''`)
+	return queryAll(TideDB, scanStationItem, `select station_id, name from items where available != '' and deleted_at is null`)
 }
 
 func scanStationItem(rows *sql.Rows, s *common.StationItemStruct) error {
@@ -108,8 +128,12 @@ func UpdateAvailableItems(upstreamId int, newAvail common.UUIDStringsMap) (int64
 	defer func() {
 		_ = tx.Rollback()
 	}()
-	oldItems, err := queryAll(tx, scanStationItem, `select station_id, name from items where available ? $1 and 
-station_id in (select station_id from upstream_stations where upstream_id=$2)`, strconv.Itoa(upstreamId), upstreamId)
+	oldItems, err := queryAll(tx, scanStationItem,
+		`select station_id, name from items
+		  where available ? $1
+		    and deleted_at is null
+		    and station_id in (select station_id from upstream_stations where upstream_id=$2)`,
+		strconv.Itoa(upstreamId), upstreamId)
 	if err != nil {
 		return n, err
 	}
@@ -140,12 +164,19 @@ station_id in (select station_id from upstream_stations where upstream_id=$2)`, 
 }
 
 func addAvailableTx(tx *sql.Tx, stationId uuid.UUID, itemName string, upstreamId int) error {
-	_, err := tx.Exec(`update items set available = items.available||hstore($3, NULL) where station_id=$1 and name=$2`, stationId, itemName, strconv.Itoa(upstreamId))
+	_, err := tx.Exec(
+		`update items set available = items.available || hstore($3, NULL)
+		  where station_id=$1 and name=$2 and deleted_at is null`,
+		stationId, itemName, strconv.Itoa(upstreamId),
+	)
 	return err
 }
 
 func removeAvailableTx(tx *sql.Tx, stationId uuid.UUID, itemName string, upstreamId int) error {
-	_, err := tx.Exec(`update items set available = delete(available,$3) where station_id=$1 and name=$2`, stationId, itemName, strconv.Itoa(upstreamId))
+	_, err := tx.Exec(
+		`update items set available = delete(available, $3) where station_id=$1 and name=$2`,
+		stationId, itemName, strconv.Itoa(upstreamId),
+	)
 	return err
 }
 
@@ -155,27 +186,13 @@ func RemoveAvailableByUpstreamId(upstreamId int) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec(`update items set available = delete(available,$1::text) where station_id in
-(select station_id from upstream_stations where upstream_id=$1)`, upstreamId)
+	_, err = tx.Exec(
+		`update items set available = delete(available, $1::text)
+		  where station_id in (select station_id from upstream_stations where upstream_id=$1)`,
+		upstreamId,
+	)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
-
-//func AddAvailable(upstreamId int, stationId uuid.UUID, itemName string) error {
-//	tx, err := TideDB.Begin()
-//	if err != nil {
-//		return err
-//	}
-//	defer func() {
-//		_ = tx.Rollback()
-//	}()
-//	_, err = tx.Exec(`insert into items(station_id,name,available) values ($1, $2, hstore($3, NULL))
-//on conflict(station_id,name) do update set available = items.available||hstore($3, NULL)`,
-//		stationId, itemName, strconv.Itoa(upstreamId))
-//	if err != nil {
-//		return err
-//	}
-//	return tx.Commit()
-//}

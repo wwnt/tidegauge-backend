@@ -26,6 +26,7 @@ const (
 	kMsgUpdateStationStatus   = "UpdateStationStatus"
 	kMsgMissItemStatus        = "MissItemStatus"
 	kMsgUpdateItemStatus      = "UpdateItemStatus"
+	kMsgStatusEvent           = "StatusEvent"
 	kMsgMissData              = "MissData"
 	kMsgData                  = "data"
 	kMsgDataGpio              = "data_gpio"
@@ -37,30 +38,39 @@ type forwardDataStruct struct {
 	common.DataTimeStruct
 }
 
+type StatusEventBody struct {
+	Seq        int64          `json:"seq"`
+	StationId  uuid.UUID      `json:"station_id"`
+	Identifier string         `json:"identifier"`
+	ItemName   string         `json:"item_name"`
+	Status     common.Status  `json:"status"`
+	Detail     string         `json:"detail"`
+	ChangedAt  custype.UnixMs `json:"changed_at"`
+}
+
 type SendMsgStruct struct {
 	Type string `json:"type"`
 	Body any    `json:"body"`
 }
+
 type RcvMsgStruct struct {
 	Type string          `json:"type"`
 	Body json.RawMessage `json:"body"`
 }
 
 func updateStationStatusAndBroadcast(stationId uuid.UUID, identifier string, status common.Status) (ok bool) {
-	now := custype.ToUnixMs(time.Now())
-	if n, err := db.UpdateStationStatus(stationId, status, now.ToTime()); err != nil {
+	now := time.Now().Truncate(time.Millisecond)
+	res, err := db.Ingest(nil, []db.IngestStatusEvent{{
+		StationID: stationId,
+		ItemName:  "",
+		ChangedAt: now,
+		Status:    status,
+	}}, nil, nil)
+	if err != nil {
 		slog.Error("Failed to update station status", "station_id", stationId, "status", status, "error", err)
-		return
-	} else if n > 0 {
-		hub.Publish(BrokerStatus, SendMsgStruct{
-			Type: kMsgUpdateStationStatus,
-			Body: common.StationStatusStruct{
-				StationId:          stationId,
-				Identifier:         identifier,
-				StatusChangeStruct: common.StatusChangeStruct{Status: status, ChangedAt: now},
-			},
-		}, nil)
+		return false
 	}
+	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, false)
 	return true
 }
 

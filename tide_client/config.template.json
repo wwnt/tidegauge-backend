@@ -1,12 +1,9 @@
 {
 	"log_level": "info",
 	"listen": "localhost:7100",
-	"server": "192.168.1.3:7102",
-	"sync_v2": {
-		"enabled": false,
-		"addr": "http://192.168.1.3:7100"
-	},
+	"server": "http://192.168.1.3:7100",
 	"identifier": "station1",
+	"token": "",
 	"devices": {
 		"uart": [
 			"devices_uart_arduino.json",

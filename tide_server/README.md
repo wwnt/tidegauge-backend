@@ -8,13 +8,13 @@
     - [5.1. Linux Service](#51-linux-service)
     - [5.2. Windows Service](#52-windows-service)
     - [5.3. Docker](#53-docker)
-- [6. Sync v2 (HTTP Upgrade over same port)](#6-sync-v2-http-upgrade-over-same-port)
+- [6. Station & Relay Sync](#6-station--relay-sync)
 
 # 1. Prerequisite
 
-- Postgresql
+- Postgresql (14 or newer)
 - Syncthing
-- Keycloak
+- Keycloak (optional; built-in JWT login is used if `keycloak.base_path` is empty)
 
 # 2. Install third party
 
@@ -40,7 +40,15 @@ Following https://docs.syncthing.net/users/autostart.html
 
 # 3. Init postgresql database
 
+Fresh installation:
+
 `psql -d tidegauge -U postgres -f tide_server/schema.sql`
+
+Upgrading an existing deployment from per-item tables (`item_status_log`, `rpi_status_log`, per-item data tables) to the unified schema (`items`, `item_data`, `status_events`, `sync_state`):
+
+`./tide_server -migrate -config config.json`
+
+`-migrate` upgrades columns/tables idempotently, copies all historical item data, status logs, and Raspberry Pi CPU temperatures into the unified tables, verifies row counts, and leaves legacy tables untouched for manual inspection/cleanup. Use `-migrate-verify-only` to re-check counts without modifying data.
 
 `schema.sql` creates a built-in super admin, `tgm-admin`, with the initial password `123456`.
 When the server runs without Keycloak (no `keycloak.base_path` in the config, i.e. local JWT login),
@@ -52,7 +60,7 @@ while the default password is still in use.
 
 ## 4.1. Windows or Linux
 
-`go build`
+`go build ./tide_server`
 
 ```shell
 $ ./tide_server -h
@@ -63,6 +71,10 @@ Usage of ./tide_server:
         debug mode (default true)
   -dir string
         working dir (default ".")
+  -migrate
+        upgrade Postgres schema and migrate legacy tables, then exit
+  -migrate-verify-only
+        verify legacy migration counts without writing, then exit
 ```
 
 ## 4.2. Docker
@@ -103,38 +115,15 @@ services:
     restart: unless-stopped
 ```
 
-# 6. Sync v2 (HTTP Upgrade over same port)
+# 6. Station & Relay Sync
 
-Sync v2 can run on the same `listen` address as existing HTTP APIs.
+Station sync and server-to-server relay both share the `listen` HTTP port:
 
-```json
-{
-  "listen": ":7100",
-  "sync_v2": {
-    "enabled": true
-  }
-}
-```
-
-Routes and modules:
-
-- `POST /sync_v2/station`: station sync ingress, registered in `tide_server/controller/router.go`
-- `POST /sync_v2/relay`: relay sync ingress, also registered in `tide_server/controller/router.go`
-- `tide_server/controller/syncv2_adapters.go`: injects database, hub, auth and permission dependencies into the v2 packages
-- `tide_server/syncv2/station/*`: station-side handler, session registry and storage logic
-- `tide_server/syncv2/relay/*`: upstream server and downstream client logic for server-to-server sync
-
-Relay authentication:
-
-For server-to-server relay (`tide_server -> tide_server`), downstream first logs in with the configured upstream account (`upstreams.username/password`) at `POST /login`, then connects to `POST /sync_v2/relay` with `Authorization: Bearer <access_token>`. The upstream applies that authenticated account's permissions when filtering synchronized data.
-
-Station sync notes:
-
-- station sync does not use bearer tokens
-- camera snapshot requests reuse the existing camera HTTP API; when a station has a live v2 connection, the server prefers the v2 command stream to fetch the snapshot
+- `POST /sync/station`: station sync HTTP Upgrade + `yamux` carrying compact binary columnar batches and reverse camera snapshot streams (`tide_server/syncstation/`). Supports optional per-station `stations.sync_token` bearer verification via `X-Station-Identifier` + `Authorization: Bearer <token>`.
+- `GET /relay/config` & `GET /relay/feed`: stateless HTTP config snapshot + cursor-based long-poll relay endpoints (`tide_server/relay/`). Downstream authenticates via `POST /login` and passes `Authorization: Bearer <access_token>`.
+- `tide.listen` & `POST /sync`: temporary legacy v1 ingress kept during rollout; both write into the unified `db.Ingest` pipeline.
 
 Related docs:
 
 - [Server API guide](../docs/server/api-guide.md)
-- [Sync V2 protocol](../docs/protocols/sync-v2-protocol.md)
-
+- [Station & Relay Sync protocol](../docs/protocols/sync-v2-protocol.md)

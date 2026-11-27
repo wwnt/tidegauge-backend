@@ -10,6 +10,15 @@ func (s *dbSuite) TestDelItem() {
 	got, err := DelItem(station1.Id, item1.Name)
 	s.Require().NoError(err)
 	s.EqualValues(1, got)
+
+	items, err := GetItems(station1.Id)
+	s.Require().NoError(err)
+	s.Empty(items, "soft-deleted item must not be returned by GetItems")
+
+	// Historical data must remain accessible after soft-delete.
+	his, err := GetDataHistory(station1.Id, item1.Name, 0, 3)
+	s.Require().NoError(err)
+	s.Equal(data, his)
 }
 
 func (s *dbSuite) TestEditItem() {
@@ -29,9 +38,10 @@ func (s *dbSuite) TestGetItems() {
 	s.Equal([]Item{item1}, got)
 }
 
-func (s *dbSuite) TestMakeSureTableExist_NewTable() {
-	err := MakeSureTableExist("test_table_name")
+func (s *dbSuite) TestGetItemByID() {
+	got, err := GetItemByID(item1.Id)
 	s.Require().NoError(err)
+	s.Equal(item1, got)
 }
 
 func (s *dbSuite) TestRemoveAllAvailable() {

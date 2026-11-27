@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"tide/common"
@@ -321,12 +322,15 @@ func TestWebapi(t *testing.T) {
 				require.NoError(t, err)
 				defer ws.CloseNow()
 
-				// /ws/global pushes BrokerStatus messages; subscribing happens server side.
+				// /ws/global pushes unified BrokerStatusEvent messages; subscribing happens server side.
 				want := SendMsgStruct{
-					Type: kMsgUpdateStationStatus,
-					Body: common.StationStatusStruct{
+					Type: kMsgStatusEvent,
+					Body: StatusEventBody{
+						Seq:        1,
 						StationId:  station1.Id,
 						Identifier: station1.Identifier,
+						Status:     common.Normal,
+						ChangedAt:  1234,
 					},
 				}
 				done := make(chan struct{})
@@ -341,18 +345,43 @@ func TestWebapi(t *testing.T) {
 						case <-ctx.Done():
 							return
 						case <-ticker.C:
-							hub.Publish(BrokerStatus, want, nil)
+							hub.Publish(BrokerStatusEvent, want, nil)
 						}
 					}
 				}()
-				hub.Publish(BrokerStatus, want, nil)
+				hub.Publish(BrokerStatusEvent, want, nil)
 
 				var msg SendMsgStruct
 				err = wsjson.Read(ctx, ws, &msg)
 				require.NoError(t, err)
 
-				assert.Equal(t, kMsgUpdateStationStatus, msg.Type)
+				assert.Equal(t, kMsgStatusEvent, msg.Type)
 				assert.Equal(t, station1.Identifier, msg.Body.(map[string]any)["identifier"])
+			})
+
+			t.Run("statusEventsAndDataHistoryByItemID", func(t *testing.T) {
+				w := doJSON(t, http.MethodGet, "/statusEvents?station_id="+station1.Id.String(), token, nil)
+				require.Equal(t, http.StatusOK, w.Code)
+				var page db.StatusEventPage
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page))
+				// user01 only has permission for items[0], plus station-level events.
+				for _, ev := range page.Items {
+					if ev.ItemName != "" {
+						require.Equal(t, items[0].Name, ev.ItemName)
+					}
+				}
+
+				// user01 is denied status intervals for items[1] and allowed for items[0].
+				w = doJSON(t, http.MethodGet, "/statusIntervals?station_id="+station1.Id.String()+"&item_name="+items[1].Name, token, nil)
+				require.Equal(t, http.StatusUnauthorized, w.Code)
+				w = doJSON(t, http.MethodGet, "/statusIntervals?station_id="+station1.Id.String()+"&item_name="+items[0].Name, token, nil)
+				require.Equal(t, http.StatusOK, w.Code)
+
+				// /dataHistory supports item_id alongside permission checks.
+				w = doJSON(t, http.MethodGet, "/dataHistory?item_id="+strconv.Itoa(items[1].Id)+"&start=0&end=100", token, nil)
+				require.Equal(t, http.StatusUnauthorized, w.Code)
+				w = doJSON(t, http.MethodGet, "/dataHistory?item_id="+strconv.Itoa(items[0].Id)+"&start=0&end=100", token, nil)
+				require.Equal(t, http.StatusOK, w.Code)
 			})
 		})
 	})

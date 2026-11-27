@@ -22,7 +22,28 @@ var (
 
 	devicesMu sync.RWMutex
 	devices   = make(map[string]any)
+
+	gpioItemsMu sync.RWMutex
+	gpioItems   = make(map[string]bool)
 )
+
+// RegisterGPIOItem marks itemName as a discrete GPIO state item (NoStatus, no health transitions).
+func RegisterGPIOItem(itemName string) {
+	gpioItemsMu.Lock()
+	gpioItems[itemName] = true
+	gpioItemsMu.Unlock()
+}
+
+// GPIOItems returns a snapshot set and sorted list of registered GPIO state item names.
+func GPIOItems() map[string]bool {
+	gpioItemsMu.RLock()
+	defer gpioItemsMu.RUnlock()
+	out := make(map[string]bool, len(gpioItems))
+	for k, v := range gpioItems {
+		out[k] = v
+	}
+	return out
+}
 
 func RegisterDevice(name string, d any) {
 	devicesMu.Lock()
@@ -90,13 +111,17 @@ func getRegisteredDevice(name string) any {
 	return device
 }
 
-type itemData struct {
+// ItemData holds a single sampled reading or failure event produced by a device driver.
+type ItemData struct {
 	At custype.UnixMs
 
 	Typ      common.MsgType
 	ItemName string
 	Value    *float64
+	Detail   string
 }
+
+type itemData = ItemData
 
 func nowMs() custype.UnixMs {
 	return custype.ToUnixMs(time.Now())

@@ -4,11 +4,13 @@ import (
 	"log"
 	"os"
 	"testing"
+
 	"tide/common"
-	"tide/pkg/pubsub"
 	"tide/tide_client/db"
 	"tide/tide_client/global"
 )
+
+var notifyCh chan struct{}
 
 func TestMain(m *testing.M) {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
@@ -17,15 +19,13 @@ func TestMain(m *testing.M) {
 	db.Init()
 	db.InitDB()
 
-	dataBroker = pubsub.NewBroker()
-	go receiveData(dataBroker)
+	notifyCh = make(chan struct{}, 1)
+	go receiveData(notifyCh)
 
 	rc := m.Run()
-
 	os.Exit(rc)
 }
 
-var dataBroker *pubsub.Broker
 var station1Info = common.StationInfoStruct{
 	Identifier: "station1",
 	Devices: common.StringMapMap{

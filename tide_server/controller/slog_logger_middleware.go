@@ -76,7 +76,11 @@ func slogLoggerMiddleware(next http.Handler) http.Handler {
 
 		if global.Config.Debug {
 			pathKey := strings.TrimPrefix(r.URL.Path, "/")
-			if _, ok := skipPaths[pathKey]; !ok {
+			_, skip := skipPaths[pathKey]
+			if pathKey == "relay/feed" && sw.Status() == http.StatusOK {
+				skip = true
+			}
+			if !skip {
 				slog.Debug("HTTP request",
 					"path", r.URL.Path,
 					"status", sw.Status(),

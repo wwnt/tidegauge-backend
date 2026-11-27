@@ -102,6 +102,7 @@ func (gpioStateDetection) NewGPIODevice(gpio *gpiocdev.Chip, rawConf json.RawMes
 		slog.Error("RequestLine returned error", "error", err)
 		os.Exit(1)
 	}
+	RegisterGPIOItem(conf.ItemName)
 	slog.Info("watch on gpio pin", "pin", conf.Pin)
 	project.RegisterReleaseFunc(func() { _ = ll.Close() })
 	if reportInitialValue {

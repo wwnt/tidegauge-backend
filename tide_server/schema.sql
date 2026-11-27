@@ -13,7 +13,11 @@ create table stations
     status_changed_at timestamptz default 'epoch'        not null,
     cameras           jsonb       default 'null'         not null,
     upstream          boolean     default false          not null,
-    deleted_at        timestamptz
+    deleted_at        timestamptz,
+    client_log_id     uuid,
+    acked_data_seq    bigint      default 0              not null,
+    acked_status_seq  bigint      default 0              not null,
+    sync_token        varchar     default ''             not null
 );
 create index on stations (deleted_at);
 
@@ -28,15 +32,47 @@ create table devices
 
 create table items
 (
-    station_id        uuid                        not null,
+    id                integer generated always as identity primary key,
+    station_id        uuid                        not null references stations on delete cascade,
     name              varchar                     not null,
     type              varchar     default ''      not null,
-    device_name       varchar     default ''      not null,
+    device_name       varchar,
     status            varchar     default ''      not null,
     status_changed_at timestamptz default 'epoch' not null,
     available         hstore      default ''      not null,
-    primary key (station_id, name),
-    foreign key (station_id, device_name) references devices (station_id, name) on delete cascade
+    deleted_at        timestamptz,
+    unique (station_id, name)
+);
+create index items_active_station_idx on items (station_id) where deleted_at is null;
+
+create table item_data
+(
+    item_id     integer          not null references items (id) on delete cascade,
+    recorded_at timestamptz      not null,
+    value       double precision not null,
+    seq         bigint generated always as identity,
+    primary key (item_id, recorded_at)
+);
+create unique index item_data_seq_idx on item_data (seq);
+
+create table status_events
+(
+    seq        bigint generated always as identity primary key,
+    station_id uuid        not null references stations (id) on delete cascade,
+    item_name  varchar     not null default '',
+    changed_at timestamptz not null,
+    status     varchar     not null,
+    detail     text        not null default '',
+    unique (station_id, item_name, changed_at, status)
+);
+create index status_events_changed_at_idx on status_events (changed_at desc, seq desc);
+create index status_events_lookup_idx on status_events (station_id, item_name, changed_at desc, seq desc);
+
+create table sync_state
+(
+    id             integer primary key check (id = 1),
+    log_id         uuid   not null,
+    config_version bigint not null default 1
 );
 
 create table device_record
@@ -53,10 +89,13 @@ create table device_record
 
 create table upstreams
 (
-    id       serial  not null primary key,
-    username varchar not null,
-    password varchar not null,
-    url      varchar not null,
+    id            serial           not null primary key,
+    username      varchar          not null,
+    password      varchar          not null,
+    url           varchar          not null,
+    log_id        uuid,
+    data_cursor   bigint default 0 not null,
+    status_cursor bigint default 0 not null,
     unique (username, url)
 );
 
@@ -90,23 +129,6 @@ create table permissions_camera_status
     station_id  uuid    not null,
     camera_name varchar not null,
     primary key (username, station_id, camera_name)
-);
-
-create table item_status_log
-(
-    station_id uuid        not null references stations on delete cascade,
-    row_id     bigint      not null,
-    item_name  varchar     not null,
-    status     varchar     not null,
-    changed_at timestamptz not null,
-    primary key (station_id, row_id)
-);
-
-create table rpi_status_log
-(
-    station_id uuid             not null references stations on delete cascade,
-    cpu_temp   double precision not null,
-    timestamp  timestamptz      not null
 );
 
 insert into users(username, role, live_camera, password_hash)

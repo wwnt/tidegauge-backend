@@ -30,6 +30,9 @@ func tideDataReceiver() {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			continue
 		}
 		go handleStationConn(conn)
@@ -98,7 +101,6 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 
 	defer func() {
 		updateStationStatusAndBroadcast(stationId, info.Identifier, common.Disconnected)
-		// Finish all the work, then delete from recvConnections
 		recvConnections.Delete(stationId)
 	}()
 	if !updateStationStatusAndBroadcast(stationId, info.Identifier, common.Normal) {
@@ -110,8 +112,10 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 		return
 	}
 
-	if !SyncStationInfo(stationId, info) {
+	if ok, changed := SyncStationInfo(stationId, info); !ok {
 		return
+	} else if changed {
+		bumpConfigAndNotify()
 	}
 
 	if !WriteItemsLatest(encoder, stationId, info.Devices) {
@@ -127,6 +131,8 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 		return
 	}
 
+	identifiers := map[uuid.UUID]string{stationId: info.Identifier}
+
 	for {
 		var msg common.ReceiveMsgStruct
 		if err = decoder.Decode(&msg); err != nil {
@@ -136,51 +142,40 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 			break
 		}
 		switch msg.Type {
-		case common.MsgData:
+		case common.MsgData, common.MsgGpioData:
 			var body common.ItemNameDataTimeStruct
 			if err = json.Unmarshal(msg.Body, &body); err != nil {
 				slog.Error("Failed to unmarshal data message", "error", err)
 				return
 			}
-			// save and publish
-			if _, err = db.SaveDataHistory(stationId, body.ItemName, body.Value, body.Millisecond.ToTime()); err != nil {
+			res, err := db.Ingest([]db.IngestPoint{{
+				StationID:  stationId,
+				ItemName:   body.ItemName,
+				RecordedAt: body.Millisecond.ToTime(),
+				Value:      body.Value,
+				IsGPIO:     msg.Type == common.MsgGpioData,
+			}}, nil, nil, nil)
+			if err != nil {
 				slog.Error("Failed to save data history", "item_name", body.ItemName, "error", err)
 				return
 			}
-			stationItem := common.StationItemStruct{StationId: stationId, ItemName: body.ItemName}
-			hub.PublishDelayedData(forwardDataStruct{
-				Type:              kMsgData,
-				StationItemStruct: stationItem,
-				DataTimeStruct:    body.DataTimeStruct,
-			}, stationItem)
-		case common.MsgGpioData:
-			var body common.ItemNameDataTimeStruct
-			if err = json.Unmarshal(msg.Body, &body); err != nil {
-				slog.Error("Failed to unmarshal GPIO data message", "error", err)
-				return
-			}
-			if _, err = db.UpdateItemStatus(stationId, body.ItemName, common.NoStatus, body.Millisecond.ToTime()); err != nil {
-				slog.Error("Failed to update item status", "item_name", body.ItemName, "error", err)
-				return
-			}
-			if _, err = db.SaveDataHistory(stationId, body.ItemName, body.Value, body.Millisecond.ToTime()); err != nil {
-				slog.Error("Failed to save GPIO data history", "item_name", body.ItemName, "error", err)
-				return
-			}
-			stationItem := common.StationItemStruct{StationId: stationId, ItemName: body.ItemName}
-			hub.PublishDelayedData(forwardDataStruct{
-				Type:              kMsgDataGpio,
-				StationItemStruct: stationItem,
-				DataTimeStruct:    body.DataTimeStruct,
-			}, stationItem)
+			publishIngestResult(res, identifiers, true)
 		case common.MsgRpiStatus:
 			var body common.RpiStatusTimeStruct
 			if err = json.Unmarshal(msg.Body, &body); err != nil {
 				slog.Error("Failed to unmarshal RPI status message", "error", err)
 				return
 			}
-			if err = db.SaveRpiStatus(stationId, body.CpuTemp, body.Millisecond.ToTime()); err != nil {
+			res, err := db.Ingest([]db.IngestPoint{{
+				StationID:  stationId,
+				ItemName:   "rpi_cpu_temp",
+				RecordedAt: body.Millisecond.ToTime(),
+				Value:      body.CpuTemp,
+			}}, nil, nil, nil)
+			if err != nil {
 				slog.Error("Failed to save RPI status", "station_id", stationId, "error", err)
+			} else if feedNotifier != nil && len(res.DataPoints) > 0 {
+				feedNotifier.Notify()
 			}
 		case common.MsgItemStatus:
 			var body common.RowIdItemStatusStruct
@@ -188,7 +183,6 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 				slog.Error("Failed to unmarshal item status message", "error", err)
 				return
 			}
-			// save and publish
 			saveAndUpdateItemStatus(stationId, info.Identifier, body)
 		default:
 		}
@@ -203,14 +197,15 @@ func saveAndUpdateItemStatus(stationId uuid.UUID, identifier string, statusLog c
 		"status", statusLog.Status,
 		"changed_at", statusLog.ChangedAt.ToTime(),
 	)
-	if n, err := db.UpdateAndSaveStatusLog(stationId, statusLog.RowId, statusLog.ItemName, statusLog.Status, statusLog.ChangedAt.ToTime()); err != nil {
+	res, err := db.Ingest(nil, []db.IngestStatusEvent{{
+		StationID: stationId,
+		ItemName:  statusLog.ItemName,
+		ChangedAt: statusLog.ChangedAt.ToTime(),
+		Status:    statusLog.Status,
+	}}, nil, nil)
+	if err != nil {
 		slog.Error("Failed to update and save status log", "item_name", statusLog.ItemName, "error", err)
-	} else if n > 0 {
-		hub.Publish(BrokerStatus, SendMsgStruct{Type: kMsgUpdateItemStatus,
-			Body: common.FullItemStatusStruct{
-				StationId:             stationId,
-				Identifier:            identifier,
-				RowIdItemStatusStruct: statusLog,
-			}}, nil)
+		return
 	}
+	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, false)
 }

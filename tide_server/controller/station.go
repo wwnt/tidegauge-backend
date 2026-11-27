@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"tide/common"
 	"tide/pkg/custype"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
@@ -42,7 +43,8 @@ func EditStation(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !station.Upstream { // Only sync the local station
+	bumpConfigAndNotify()
+	if !station.Upstream { // Only sync the local station for temporary v1 relay
 		hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncStation, Body: station}, nil)
 	}
 	writeOK(w)
@@ -68,14 +70,14 @@ func DelStation(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	} else if n > 0 {
-		// 断开该站点的在线连接，v1 和 Sync V2 两条接入路径都要处理；
-		// 否则已删除的站点还会继续往库里写数据。
+		// Disconnect both new syncstation and legacy v1 connections so deleted station stops writing.
 		if value, ok := recvConnections.Load(stationId); ok {
 			_ = value.(*yamux.Session).Close()
 		}
-		if v2StationServer != nil {
-			v2StationServer.Disconnect(stationId)
+		if stationServer != nil {
+			stationServer.Disconnect(stationId)
 		}
+		bumpConfigAndNotify()
 		hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgDelUpstreamStation, Body: stationId}, nil)
 	}
 	writeOK(w)
@@ -119,6 +121,7 @@ func EditDevice(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	bumpConfigAndNotify()
 	hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncDevice, Body: device}, nil)
 	writeOK(w)
 }
@@ -165,6 +168,7 @@ func EditDeviceRecord(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	bumpConfigAndNotify()
 	hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgEditDeviceRecord, Body: dr}, nil)
 	writeOK(w)
 }
@@ -191,6 +195,43 @@ func ListItem(w http.ResponseWriter, r *http.Request) {
 
 func DataHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	start, _ := strconv.ParseInt(q.Get("start"), 10, 64)
+	end, _ := strconv.ParseInt(q.Get("end"), 10, 64)
+
+	if rawItemID := q.Get("item_id"); rawItemID != "" {
+		itemID, err := strconv.Atoi(rawItemID)
+		if err != nil || itemID <= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		item, err := db.GetItemByID(itemID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			return
+		}
+		if requestRole(r) < auth.Admin {
+			if !authorization.CheckPermission(requestUsername(r), item.StationId, item.Name) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+		ds, err := db.GetDataHistoryByItemID(itemID, custype.UnixMs(start), custype.UnixMs(end))
+		if err != nil {
+			slog.Error("Failed to get data history by item_id", "item_id", itemID, "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if ds == nil {
+			ds = []common.DataTimeStruct{}
+		}
+		writeJSON(w, http.StatusOK, ds)
+		return
+	}
+
 	itemName := q.Get("item_name")
 	if itemName == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -201,9 +242,6 @@ func DataHistory(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-
-	start, _ := strconv.ParseInt(q.Get("start"), 10, 64)
-	end, _ := strconv.ParseInt(q.Get("end"), 10, 64)
 
 	if requestRole(r) < auth.Admin {
 		if !authorization.CheckPermission(requestUsername(r), stationId, itemName) {
@@ -218,19 +256,8 @@ func DataHistory(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	if ds == nil {
+		ds = []common.DataTimeStruct{}
+	}
 	writeJSON(w, http.StatusOK, ds)
 }
-
-//func bind(c *gin.Context, obj any) bool {
-//	if errs := c.ShouldBind(obj); errs != nil {
-//		logger.Error(errs.Error())
-//		if errs, ok := errs.(validator.ValidationErrors); ok {
-//			for _, err := range errs {
-//				_, _ = c.Writer.WriteString(err.Field() + ": input error\n")
-//			}
-//		}
-//		return false
-//	} else {
-//		return true
-//	}
-//}

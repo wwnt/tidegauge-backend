@@ -1,0 +1,126 @@
+package syncwire
+
+import (
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBatchRoundTrip(t *testing.T) {
+	want := Batch{
+		DataMaxSeq:   42,
+		StatusMaxSeq: 7,
+		Columns: []DataColumn{
+			{
+				ItemName:   "water_level",
+				Timestamps: []int64{1764200000000, 1764200060000, 1764200030000, 1764200120000},
+				Values:     []float64{2.315, -0.5, 0, 100.123456789},
+			},
+			{
+				ItemName:   "wind_speed",
+				Timestamps: []int64{1764200000000},
+				Values:     []float64{5.2},
+			},
+		},
+		StatusEvents: []StatusEvent{
+			{ItemName: "water_level", ChangedAt: 1764200000000, Status: "Abnormal", Detail: "timeout"},
+			{ItemName: "water_level", ChangedAt: 1764200120000, Status: "Normal", Detail: ""},
+		},
+	}
+
+	raw, err := EncodeBatch(want)
+	require.NoError(t, err)
+
+	got, err := DecodeBatch(raw)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestBatchEmptyRoundTrip(t *testing.T) {
+	want := Batch{DataMaxSeq: 10, StatusMaxSeq: 3}
+	require.True(t, want.Empty())
+
+	raw, err := EncodeBatch(want)
+	require.NoError(t, err)
+
+	got, err := DecodeBatch(raw)
+	require.NoError(t, err)
+	require.Empty(t, got.Columns)
+	require.Empty(t, got.StatusEvents)
+	require.Equal(t, int64(10), got.DataMaxSeq)
+	require.Equal(t, int64(3), got.StatusMaxSeq)
+}
+
+func TestBatchCompactSize(t *testing.T) {
+	// 500 1-minute samples across one column should encode cleanly under ~6 KiB (~11 bytes/point).
+	const n = 500
+	ts := make([]int64, n)
+	vals := make([]float64, n)
+	base := int64(1764200000000)
+	for i := range n {
+		ts[i] = base + int64(i)*60000
+		vals[i] = 1.23 + float64(i)*0.01
+	}
+	raw, err := EncodeBatch(Batch{
+		DataMaxSeq: n,
+		Columns:    []DataColumn{{ItemName: "water_level", Timestamps: ts, Values: vals}},
+	})
+	require.NoError(t, err)
+	require.Less(t, len(raw), n*12)
+}
+
+func TestRelayFeedRoundTrip(t *testing.T) {
+	st1 := uuid.New()
+	st2 := uuid.New()
+	want := RelayFeed{
+		LogID:         uuid.New(),
+		ConfigVersion: 9,
+		NextDataSeq:   1000,
+		NextStatusSeq: 55,
+		HasMore:       true,
+		Columns: []DataColumn{
+			{
+				StationID:  st1,
+				ItemName:   "air_temp",
+				Timestamps: []int64{1700000000000, 1700000060000},
+				Values:     []float64{21.5, 21.6},
+			},
+			{
+				StationID:  st2,
+				ItemName:   "rpi_cpu_temp",
+				Timestamps: []int64{1700000005000},
+				Values:     []float64{45.7},
+			},
+		},
+		StatusEvents: []StatusEvent{
+			{StationID: st1, ItemName: "", ChangedAt: 1700000000100, Status: "Disconnected", Detail: "eof"},
+			{StationID: st2, ItemName: "air_temp", ChangedAt: 1700000060000, Status: "Normal", Detail: ""},
+		},
+	}
+
+	raw, err := EncodeRelayFeed(want)
+	require.NoError(t, err)
+
+	got, err := DecodeRelayFeed(raw)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestCodecRejectsInvalidPayloads(t *testing.T) {
+	_, err := EncodeBatch(Batch{Columns: []DataColumn{{ItemName: "x", Timestamps: []int64{1}, Values: []float64{1, 2}}}})
+	require.Error(t, err)
+
+	_, err = EncodeBatch(Batch{Columns: []DataColumn{{ItemName: "", Timestamps: []int64{1}, Values: []float64{1}}}})
+	require.Error(t, err)
+
+	_, err = DecodeBatch([]byte{99, 0, 0})
+	require.Error(t, err)
+
+	raw, err := EncodeBatch(Batch{Columns: []DataColumn{{ItemName: "x", Timestamps: []int64{1, 2}, Values: []float64{3, 4}}}})
+	require.NoError(t, err)
+	_, err = DecodeBatch(raw[:len(raw)-3])
+	require.Error(t, err)
+	_, err = DecodeBatch(append(raw, 0))
+	require.Error(t, err)
+}
