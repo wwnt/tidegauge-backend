@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
-	"net/http"
 	"os"
 	"sync"
 	"time"
@@ -30,6 +29,8 @@ import (
 var (
 	editMu sync.Mutex
 
+	serverLifecycle *project.Lifecycle
+
 	hub *SyncHub
 
 	userManager   auth.UserManager
@@ -50,11 +51,22 @@ const (
 	schemaDefaultAdminPassword = "123456"
 )
 
-func Init() {
-	db.Init()
-	project.RegisterReleaseFunc(db.CloseDB)
+func Init(lc *project.Lifecycle) {
+	if lc == nil {
+		lc = project.NewLifecycle(context.Background())
+	}
+	serverLifecycle = lc
 
-	go refreshExternalSeaData()
+	db.Init()
+	lc.OnCleanup("postgres", func(context.Context) error {
+		db.CloseDB()
+		return nil
+	})
+
+	configureExternalHTTPClient(global.Config.ExternalSea.Proxy)
+	if !disableExternalSeaRefresh {
+		startExternalSeaRefresh(lc)
+	}
 
 	if global.Config.Keycloak.BasePath != "" {
 		userManager = usermanager.NewKeycloak(
@@ -107,6 +119,7 @@ func Init() {
 		RemoteAddrFunc: requestRemoteAddr,
 		Logger:         slog.Default(),
 	}
+	lc.OnStop("sync-station-sessions", stationServer.CloseAll)
 	relayServer = &relay.Server{
 		Auth: relay.AuthDeps{
 			Permission:          authorization,
@@ -142,9 +155,7 @@ func Init() {
 		Logger: slog.Default(),
 	}
 	if gnssServer.Enabled() {
-		gnssCtx, gnssCancel := context.WithCancel(context.Background())
-		project.RegisterReleaseFunc(gnssCancel)
-		go gnssServer.StartCleanupLoop(gnssCtx)
+		lc.Go("gnss-cleanup", gnssServer.StartCleanupLoop)
 	}
 
 	upstreams, err := db.GetUpstreams()
@@ -153,18 +164,12 @@ func Init() {
 		os.Exit(1)
 	}
 	for _, upstream := range upstreams {
-		go startSync(upstream)
+		startSync(lc, upstream)
 	}
-	go tideDataReceiver()
+	startV1StationReceiver(lc)
 
 	r := setupRouter()
-
-	go func() {
-		if err := runHTTPServer(r); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("HTTP server failed", "error", err)
-			os.Exit(1)
-		}
-	}()
+	startHTTPServer(lc, r)
 }
 
 func bumpConfigAndNotify() {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"tide/common"
 	"tide/pkg"
+	"tide/pkg/project"
 	"tide/tide_client/connWrap"
 	"tide/tide_client/connWrap/tcp"
 	"tide/tide_client/device"
@@ -22,7 +23,7 @@ type tcpDeviceConfig struct {
 	Config      json.RawMessage `json:"config"`
 }
 
-func newTcpConn(rawConf json.RawMessage) common.StringMapMap {
+func newTcpConn(_ *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf tcpDeviceConfig
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 

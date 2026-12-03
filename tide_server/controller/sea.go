@@ -73,7 +73,7 @@ func IOCHistory(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	resp, err := externalHTTPClient.Do(req)
+	resp, err := getExternalHTTPClient().Do(req)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return

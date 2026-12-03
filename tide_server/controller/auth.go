@@ -363,7 +363,7 @@ func EditUpstream(w http.ResponseWriter, r *http.Request) {
 	if value, ok := recvConnections.Load(upstream.Id); ok {
 		value.(*upstreamSyncState).cancel()
 	}
-	go startSync(upstream)
+	startSync(serverLifecycle, upstream)
 	writeOK(w)
 }
 

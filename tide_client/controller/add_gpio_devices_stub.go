@@ -7,13 +7,14 @@ import (
 	"log/slog"
 	"os"
 	"tide/common"
+	"tide/pkg/project"
 )
 
 func init() {
 	RegisterConn("gpio", newGpioConn)
 }
 
-func newGpioConn(_ json.RawMessage) common.StringMapMap {
+func newGpioConn(_ *project.Lifecycle, _ json.RawMessage) common.StringMapMap {
 	slog.Error("GPIO connections are only supported on linux")
 	os.Exit(1)
 	return nil

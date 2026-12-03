@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
 	"log"
 	"os"
 	"testing"
+	"time"
 
 	"tide/common"
+	"tide/pkg/project"
 	"tide/tide_client/db"
 	"tide/tide_client/global"
 )
@@ -19,10 +22,17 @@ func TestMain(m *testing.M) {
 	db.Init()
 	db.InitDB()
 
+	lc := project.NewLifecycle(context.Background())
 	notifyCh = make(chan struct{}, 1)
-	go receiveData(notifyCh)
+	lc.Go("receive-data", func(ctx context.Context) {
+		receiveData(ctx, notifyCh)
+	})
 
 	rc := m.Run()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = lc.Shutdown(shutdownCtx)
+	db.Close()
 	os.Exit(rc)
 }
 

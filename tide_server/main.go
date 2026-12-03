@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"tide/pkg/project"
@@ -65,18 +68,25 @@ func main() {
 		return
 	}
 
-	controller.Init()
+	lc := project.NewLifecycle(context.Background())
+	if err := project.StartHeartbeat(lc, "lastActive", 30*time.Second, func(t time.Time) {
+		slog.Info("update running status", "status", "aborted", "at", t)
+	}); err != nil {
+		log.Fatal(err)
+	}
 
-	project.Run(startRunningStatus, stopRunningStatus, abortedRunningStatus)
-	project.CallReleaseFunc()
-}
-
-func startRunningStatus() {
+	controller.Init(lc)
 	slog.Info("update running status", "status", "started")
-}
-func stopRunningStatus() {
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	<-sigCtx.Done()
+	stopSig()
+
+	slog.Info("update running status", "status", "stopping")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := lc.Shutdown(shutdownCtx); err != nil {
+		slog.Error("Graceful shutdown finished with errors", "error", err)
+	}
 	slog.Info("update running status", "status", "stopped")
-}
-func abortedRunningStatus(t time.Time) {
-	slog.Info("update running status", "status", "aborted", "at", t)
 }

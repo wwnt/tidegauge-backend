@@ -477,6 +477,33 @@ func (s *Server) Disconnect(stationID uuid.UUID) bool {
 	return true
 }
 
+// CloseAll closes every active hijacked station session and waits for their
+// serve loops to exit or ctx to expire.
+func (s *Server) CloseAll(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	var conns []*stationConn
+	s.reg.Range(func(_, val any) bool {
+		if sc, ok := val.(*stationConn); ok {
+			conns = append(conns, sc)
+			_ = sc.session.Close()
+		}
+		return true
+	})
+	for _, sc := range conns {
+		if sc.done == nil {
+			continue
+		}
+		select {
+		case <-sc.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func (s *Server) log() *slog.Logger {
 	if s.Logger != nil {
 		return s.Logger

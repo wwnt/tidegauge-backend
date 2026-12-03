@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -39,14 +40,20 @@ func GetRegConn(name string) any {
 	return connReg[name]
 }
 
-func Init() {
+func Init(lc *project.Lifecycle) {
+	if lc == nil {
+		lc = project.NewLifecycle(context.Background())
+	}
 	db.Init()
-	project.RegisterReleaseFunc(db.Close)
+	lc.OnCleanup("sqlite", func(context.Context) error {
+		db.Close()
+		return nil
+	})
 	stationInfo.Identifier = global.Config.Identifier
 
 	notify := make(chan struct{}, 1)
 
-	itemNames := addDevices()
+	itemNames := addDevices(lc)
 	if addRpiStatus() {
 		itemNames = append(itemNames, rpiItemName)
 	}
@@ -55,8 +62,20 @@ func Init() {
 		os.Exit(1)
 	}
 
+	lc.OnStop("cron", func(ctx context.Context) error {
+		stopCtx := global.CronJob.Stop()
+		select {
+		case <-stopCtx.Done():
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+
 	// Start the consumer before initial cleanup because addDevices cron tasks already push into DataReceive.
-	go receiveData(notify)
+	lc.Go("receive-data", func(ctx context.Context) {
+		receiveData(ctx, notify)
+	})
 
 	scheduleRemoveOutdatedData()
 
@@ -66,14 +85,16 @@ func Init() {
 	// map 迭代顺序随机；排序保证每次重启发给服务端的 station info 一致。
 	sort.Strings(stationInfo.Cameras)
 
-	go runSyncLoop(notify)
-	startGnssSync()
+	lc.Go("station-sync", func(ctx context.Context) {
+		runSyncLoop(ctx, notify)
+	})
+	startGnssSync(lc)
 }
 
-func addDevices() []string {
+func addDevices(lc *project.Lifecycle) []string {
 	var info = stationInfo.Devices
 	for connType, files := range global.Config.Devices {
-		connFunc, ok := GetRegConn(connType).(func(json.RawMessage) common.StringMapMap)
+		connFunc, ok := GetRegConn(connType).(func(*project.Lifecycle, json.RawMessage) common.StringMapMap)
 		if !ok {
 			slog.Error("Unknown conn type in config", "conn_type", connType,
 				"known_types", []string{"uart", "tcp", "i2c", "gpio"})
@@ -85,7 +106,7 @@ func addDevices() []string {
 				slog.Error("Failed to read config file", "filename", filename, "error", err)
 				os.Exit(1)
 			}
-			subInfo := connFunc(rawConf)
+			subInfo := connFunc(lc, rawConf)
 			device.MergeInfo(info, subInfo)
 		}
 	}
@@ -119,10 +140,10 @@ func signalNotify(notify chan<- struct{}) {
 	}
 }
 
-func receiveData(notify chan<- struct{}) {
-	for itemsData := range device.DataReceive {
+func receiveData(ctx context.Context, notify chan<- struct{}) {
+	record := func(itemsData []device.ItemData) {
 		if len(itemsData) == 0 {
-			continue
+			return
 		}
 		samples := make([]db.Sample, 0, len(itemsData))
 		for _, d := range itemsData {
@@ -141,10 +162,32 @@ func receiveData(notify chan<- struct{}) {
 		changed, err := db.RecordRound(samples)
 		if err != nil {
 			slog.Error("Failed to record polling round", "error", err)
-			continue
+			return
 		}
 		if changed {
 			signalNotify(notify)
+		}
+	}
+
+	for {
+		select {
+		case itemsData, ok := <-device.DataReceive:
+			if !ok {
+				return
+			}
+			record(itemsData)
+		case <-ctx.Done():
+			for {
+				select {
+				case itemsData, ok := <-device.DataReceive:
+					if !ok {
+						return
+					}
+					record(itemsData)
+				default:
+					return
+				}
+			}
 		}
 	}
 }

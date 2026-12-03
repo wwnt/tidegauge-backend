@@ -40,6 +40,11 @@
         "client_id": "tgm-client",
         "client_secret": "!!!secret!!!"
     },
+    "external_sea": {
+        "proxy": "",
+        "ioc_interval_min": 10,
+        "gloss_interval_hours": 12
+    },
     "db": {
         "tide": {
             "host": "localhost",

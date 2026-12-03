@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"tide/common"
+	"tide/pkg/project"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
 
@@ -18,7 +20,7 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-func tideDataReceiver() {
+func startV1StationReceiver(lc *project.Lifecycle) {
 	if global.Config.Tide.Listen == "" {
 		return
 	}
@@ -27,16 +29,30 @@ func tideDataReceiver() {
 		slog.Error("Failed to start tide data receiver", "listen", global.Config.Tide.Listen, "error", err)
 		os.Exit(1)
 	}
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
+	lc.OnStop("v1-station-receiver", func(context.Context) error {
+		closeErr := ln.Close()
+		recvConnections.Range(func(_, val any) bool {
+			if sess, ok := val.(*yamux.Session); ok {
+				_ = sess.Close()
 			}
-			continue
+			return true
+		})
+		return closeErr
+	})
+	lc.Go("v1-station-accept", func(context.Context) {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+			lc.Go("v1-station-conn", func(context.Context) {
+				handleStationConn(conn)
+			})
 		}
-		go handleStationConn(conn)
-	}
+	})
 }
 
 func handleStationConn(conn net.Conn) {

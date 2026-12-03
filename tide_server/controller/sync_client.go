@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tide/internal/upstreamauth"
+	"tide/pkg/project"
 	"tide/tide_server/db"
 	"tide/tide_server/relay"
 
@@ -26,8 +27,12 @@ type upstreamSyncState struct {
 	cancel     context.CancelFunc
 }
 
-func startSync(upstreamCfg db.Upstream) {
-	ctx, cancel := context.WithCancel(context.Background())
+func startSync(lc *project.Lifecycle, upstreamCfg db.Upstream) {
+	parent := context.Background()
+	if lc != nil {
+		parent = lc.Context()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	httpClient := &http.Client{}
 	authClient, authErr := upstreamauth.NewClient(upstreamauth.Config{
 		BaseURL:      upstreamCfg.Url,
@@ -49,7 +54,15 @@ func startSync(upstreamCfg db.Upstream) {
 	}
 	recvConnections.Store(upstreamCfg.Id, upstream)
 
-	fetchUpstreamLoop(upstream)
+	run := func(context.Context) {
+		defer cancel()
+		fetchUpstreamLoop(upstream)
+	}
+	if lc != nil {
+		lc.Go("upstream-sync", run)
+		return
+	}
+	go run(ctx)
 }
 
 func fetchUpstreamLoop(upstream *upstreamSyncState) {

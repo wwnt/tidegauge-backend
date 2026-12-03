@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -26,7 +27,7 @@ type gpioDevicesConfig struct {
 	} `json:"config"`
 }
 
-func newGpioConn(rawConf json.RawMessage) common.StringMapMap {
+func newGpioConn(lc *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf gpioDevicesConfig
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 
@@ -35,12 +36,16 @@ func newGpioConn(rawConf json.RawMessage) common.StringMapMap {
 		slog.Error("Connecting", "gpio", conf.Name, "error", err)
 		os.Exit(1)
 	}
-	project.RegisterReleaseFunc(func() { _ = rpiGPIO.Close() })
+	if lc != nil {
+		lc.OnCleanup("gpio-chip:"+conf.Name, func(context.Context) error {
+			return rpiGPIO.Close()
+		})
+	}
 	slog.Info("Connected", "gpio", conf.Name)
 
 	var info = make(common.StringMapMap)
 	for _, deviceConf := range conf.Config {
-		subInfo := device.MustGPIODevice(deviceConf.Model).NewGPIODevice(rpiGPIO, deviceConf.Config)
+		subInfo := device.MustGPIODevice(deviceConf.Model).NewGPIODevice(lc, rpiGPIO, deviceConf.Config)
 		device.MergeInfo(info, subInfo)
 	}
 	return info

@@ -3,8 +3,10 @@
 package device
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -18,7 +20,7 @@ import (
 )
 
 type GPIODevice interface {
-	NewGPIODevice(chip *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap
+	NewGPIODevice(lc *project.Lifecycle, chip *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap
 }
 
 func MustGPIODevice(name string) GPIODevice {
@@ -64,7 +66,7 @@ func init() {
 
 type gpioStateDetection struct{}
 
-func (gpioStateDetection) NewGPIODevice(gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
+func (gpioStateDetection) NewGPIODevice(lc *project.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
 	var conf gpioStateConfig
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 	if conf.ItemType == "" {
@@ -104,7 +106,11 @@ func (gpioStateDetection) NewGPIODevice(gpio *gpiocdev.Chip, rawConf json.RawMes
 	}
 	RegisterGPIOItem(conf.ItemName)
 	slog.Info("watch on gpio pin", "pin", conf.Pin)
-	project.RegisterReleaseFunc(func() { _ = ll.Close() })
+	if lc != nil {
+		lc.OnStop(fmt.Sprintf("gpio-line-%d", conf.Pin), func(context.Context) error {
+			return ll.Close()
+		})
+	}
 	if reportInitialValue {
 		values := []int{0}
 		if err = ll.Values(values); err != nil {

@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"tide/common"
 	"tide/pkg"
+	"tide/pkg/project"
 	"tide/tide_client/device"
 
 	"periph.io/x/host/v3/sysfs"
@@ -23,7 +26,7 @@ type i2cDeviceConfig struct {
 	} `json:"config"`
 }
 
-func newI2cConn(rawConf json.RawMessage) common.StringMapMap {
+func newI2cConn(lc *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf i2cDeviceConfig
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 
@@ -31,6 +34,11 @@ func newI2cConn(rawConf json.RawMessage) common.StringMapMap {
 	if err != nil {
 		slog.Error("Connecting", "i2c", conf.BusNumber, "error", err)
 		os.Exit(1)
+	}
+	if lc != nil {
+		lc.OnCleanup(fmt.Sprintf("i2c-%d", conf.BusNumber), func(context.Context) error {
+			return bus.Close()
+		})
 	}
 	slog.Info("Connected", "i2c", conf.BusNumber)
 

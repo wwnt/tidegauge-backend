@@ -36,14 +36,20 @@ var stationInfo = common.StationInfoStruct{
 // onvifSnapshot is overridden in tests to avoid binding/listening to real sockets.
 var onvifSnapshot = camera.OnvifSnapshot
 
-func runSyncLoop(notify <-chan struct{}) {
+func runSyncLoop(ctx context.Context, notify <-chan struct{}) {
 	const baseDelay, maxDelay = 10 * time.Second, 10 * time.Minute
 	const stableConn = time.Minute
 	delay := baseDelay
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		started := time.Now()
-		err := syncOnce(context.Background(), global.Config.Server, global.Config.Token, stationInfo, gpioItemSlice(), notify)
+		err := syncOnce(ctx, global.Config.Server, global.Config.Token, stationInfo, gpioItemSlice(), notify)
+		if ctx.Err() != nil {
+			return
+		}
 		dur := time.Since(started).Round(time.Millisecond)
 		if dur > stableConn {
 			delay = baseDelay
@@ -54,7 +60,13 @@ func runSyncLoop(notify <-chan struct{}) {
 			"backoff", delay,
 			"error", err,
 		)
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 		delay *= 2
 		if delay > maxDelay {
 			delay = maxDelay

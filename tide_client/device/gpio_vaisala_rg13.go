@@ -3,8 +3,10 @@
 package device
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync/atomic"
@@ -23,7 +25,7 @@ func init() {
 
 type rg13 struct{}
 
-func (rg13) NewGPIODevice(gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
+func (rg13) NewGPIODevice(lc *project.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		DeviceName string  `json:"device_name"`
 		Pin        int     `json:"pin"`
@@ -59,7 +61,11 @@ func (rg13) NewGPIODevice(gpio *gpiocdev.Chip, rawConf json.RawMessage) common.S
 		os.Exit(1)
 	}
 	slog.Info("watch on gpio pin", "pin", conf.Pin)
-	project.RegisterReleaseFunc(func() { _ = ll.Close() })
+	if lc != nil {
+		lc.OnStop(fmt.Sprintf("gpio-line-%d", conf.Pin), func(context.Context) error {
+			return ll.Close()
+		})
+	}
 
 	job := func() *float64 {
 		tips := counter.Swap(0)

@@ -47,6 +47,11 @@ var Config struct {
 	Jwt struct {
 		Expire time.Duration `json:"expire"`
 	} `json:"jwt"`
+	ExternalSea struct {
+		Proxy              string `json:"proxy"`
+		IOCIntervalMin     int    `json:"ioc_interval_min"`
+		GlossIntervalHours int    `json:"gloss_interval_hours"`
+	} `json:"external_sea"`
 	Db struct {
 		Tide pgConfigStruct `json:"tide"`
 		Sea  pgConfigStruct `json:"sea"`

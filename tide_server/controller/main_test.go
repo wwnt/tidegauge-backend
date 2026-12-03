@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"log"
 	"log/slog"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -45,7 +47,10 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	Init()
+	// 测试不得访问外网（IOC/PSMSL）；禁用后台外网定时刷新。
+	disableExternalSeaRefresh = true
+	lc := project.NewLifecycle(context.Background())
+	Init(lc)
 	err = userManager.AddUser(auth.User{
 		UserBaseInfo: auth.UserBaseInfo{
 			Username: test.AdminUsername,
@@ -64,8 +69,11 @@ func TestMain(m *testing.M) {
 	exitCode := m.Run()
 
 	testServer.Close()
-	project.CallReleaseFunc()
-	db.CloseDB()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := lc.Shutdown(shutdownCtx); err != nil {
+		log.Printf("test lifecycle shutdown error: %v", err)
+	}
 	cleanupDB()
 	os.Exit(exitCode)
 }

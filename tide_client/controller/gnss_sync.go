@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"log/slog"
 	"strings"
 	"time"
@@ -20,7 +19,7 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func startGnssSync() {
+func startGnssSync(lc *project.Lifecycle) {
 	rc := global.Config.Gnss.Receiver
 	if strings.TrimSpace(rc.URL) == "" {
 		return
@@ -50,7 +49,5 @@ func startGnssSync() {
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	project.RegisterReleaseFunc(cancel)
-	go syncer.Run(ctx)
+	lc.Go("gnss-sync", syncer.Run)
 }

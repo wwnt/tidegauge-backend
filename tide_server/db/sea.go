@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strconv"
+	"strings"
 	"tide/common"
 )
 
@@ -49,13 +51,37 @@ func UpdateSeaLevel(stationsLevel []StationSeaLevel) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec("truncate table station_sea_level")
-	if err != nil {
+	// 用 DELETE + 批量 INSERT 替代 TRUNCATE，避免拿 ACCESS EXCLUSIVE 锁阻塞并发读接口。
+	if _, err = tx.Exec("delete from station_sea_level"); err != nil {
 		return err
 	}
-	for _, level := range stationsLevel {
-		_, err = tx.Exec(`insert into station_sea_level (code, lat, lon, level) VALUES ($1,$2,$3,$4)`, level.Code, level.Lat, level.Lon, level.Level)
-		if err != nil {
+	const batchSize = 200
+	for start := 0; start < len(stationsLevel); start += batchSize {
+		end := start + batchSize
+		if end > len(stationsLevel) {
+			end = len(stationsLevel)
+		}
+		batch := stationsLevel[start:end]
+		var sb strings.Builder
+		sb.WriteString("insert into station_sea_level (code, lat, lon, level) values ")
+		args := make([]any, 0, len(batch)*4)
+		for i, level := range batch {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			base := i * 4
+			sb.WriteString("($")
+			sb.WriteString(strconv.Itoa(base + 1))
+			sb.WriteString(",$")
+			sb.WriteString(strconv.Itoa(base + 2))
+			sb.WriteString(",$")
+			sb.WriteString(strconv.Itoa(base + 3))
+			sb.WriteString(",$")
+			sb.WriteString(strconv.Itoa(base + 4))
+			sb.WriteByte(')')
+			args = append(args, level.Code, level.Lat, level.Lon, level.Level)
+		}
+		if _, err = tx.Exec(sb.String(), args...); err != nil {
 			return err
 		}
 	}
@@ -114,14 +140,40 @@ func UpdateStationInfoGlossAll(stations []GlossStation) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec("truncate table station_info_gloss_all")
-	if err != nil {
+	if _, err = tx.Exec("delete from station_info_gloss_all"); err != nil {
 		return err
 	}
-	for _, station := range stations {
-		_, err = tx.Exec(`insert into station_info_gloss_all (id, name, country, latitude, longitude, latest_psmsl, latest_psmsl_rlr, latest_bodc, latest_sonel, latest_jasl, latest_uhslc_fast, latest_vliz)
-values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, station.Id, station.Name, station.Country, station.Latitude, station.Longitude, station.LatestPsmsl, station.LatestPsmslRlr, station.LatestBodc, station.LatestSonel, station.LatestJasl, station.LatestUhslcFast, station.LatestVliz)
-		if err != nil {
+	const batchSize = 200
+	for start := 0; start < len(stations); start += batchSize {
+		end := start + batchSize
+		if end > len(stations) {
+			end = len(stations)
+		}
+		batch := stations[start:end]
+		var sb strings.Builder
+		sb.WriteString("insert into station_info_gloss_all (id, name, country, latitude, longitude, latest_psmsl, latest_psmsl_rlr, latest_bodc, latest_sonel, latest_jasl, latest_uhslc_fast, latest_vliz) values ")
+		args := make([]any, 0, len(batch)*12)
+		for i, station := range batch {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			base := i * 12
+			sb.WriteByte('(')
+			for c := 1; c <= 12; c++ {
+				if c > 1 {
+					sb.WriteByte(',')
+				}
+				sb.WriteByte('$')
+				sb.WriteString(strconv.Itoa(base + c))
+			}
+			sb.WriteByte(')')
+			args = append(args,
+				station.Id, station.Name, station.Country, station.Latitude, station.Longitude,
+				station.LatestPsmsl, station.LatestPsmslRlr, station.LatestBodc, station.LatestSonel,
+				station.LatestJasl, station.LatestUhslcFast, station.LatestVliz,
+			)
+		}
+		if _, err = tx.Exec(sb.String(), args...); err != nil {
 			return err
 		}
 	}

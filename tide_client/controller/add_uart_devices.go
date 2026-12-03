@@ -6,6 +6,7 @@ import (
 	"os"
 	"tide/common"
 	"tide/pkg"
+	"tide/pkg/project"
 	"tide/tide_client/connWrap"
 	"tide/tide_client/connWrap/uart"
 	"tide/tide_client/device"
@@ -23,7 +24,7 @@ type uartDeviceConfig struct {
 	Config      json.RawMessage `json:"config"`
 }
 
-func newUartConn(rawConf json.RawMessage) common.StringMapMap {
+func newUartConn(_ *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf uartDeviceConfig
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 
