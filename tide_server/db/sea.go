@@ -2,10 +2,8 @@ package db
 
 import (
 	"database/sql"
-	"errors"
 	"strconv"
 	"strings"
-	"tide/internal/common"
 )
 
 func GetSeaLevel() (any, error) {
@@ -86,21 +84,6 @@ func UpdateSeaLevel(stationsLevel []StationSeaLevel) error {
 		}
 	}
 	return tx.Commit()
-}
-
-type SateAltimetry struct {
-	Lat      float64 `json:"lat"`
-	Lon      float64 `json:"lon"`
-	SeaLevel float64 `json:"seaLevel"`
-}
-
-func GetSateAltimetry(tn string) (any, error) {
-	if common.ContainsIllegalCharacter(tn) {
-		return nil, errors.New("Table name contains illegal characters: " + tn)
-	}
-	return queryAll(seaDB, func(rows *sql.Rows, s *SateAltimetry) error {
-		return rows.Scan(&s.Lat, &s.Lon, &s.SeaLevel)
-	}, `select`+` lat, lon, sealevel from "`+tn+`"`)
 }
 
 type GlossStation struct {

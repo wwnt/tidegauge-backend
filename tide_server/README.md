@@ -123,7 +123,7 @@ Station sync and server-to-server relay both share the `listen` HTTP port:
 - `GET /sync/gnss/manifest` & `PUT /sync/gnss/file`: stateless HTTP manifest reconciliation and verified atomic GNSS file upload (`tide_server/gnsssync/`), enabled when `tide.gnss.storage` is configured. Uses `X-Station-Identifier` + `Authorization: Bearer <token>` (station-specific `tide.gnss.stations.<id>.token` or fallback to local `stations.sync_token`).
 - `GET /relay/config` & `GET /relay/feed`: stateless HTTP config snapshot + cursor-based long-poll relay endpoints (`tide_server/relay/`). Downstream authenticates via `POST /login` and passes `Authorization: Bearer <access_token>`.
 - `tide.listen` & `POST /sync`: temporary legacy v1 ingress kept during rollout; both write into the unified `db.Ingest` pipeline.
-- Optional `external_sea` config (`proxy`, `ioc_interval_min` default `10`, `gloss_interval_hours` default `12`): controls background IOC/GLOSS refreshes and `GET /IOCHistory` proxying. When `proxy` is empty, standard `HTTP_PROXY`/`HTTPS_PROXY` environment variables apply (or direct connection).
+- Optional `external_sea` config (`proxy`, `ioc_interval_min` default `10`, `gloss_interval_hours` default `12`, `sate_altimetry_dir`): controls background IOC/GLOSS refreshes, `GET /IOCHistory` proxying, and static `<tableName>.json.gz` / `.json` files served by `GET /getSeaLevelList` (replacing the legacy `sate_altimetry` Postgres database). When `proxy` is empty, standard `HTTP_PROXY`/`HTTPS_PROXY` environment variables apply (or direct connection).
 
 Related docs:
 

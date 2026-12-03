@@ -43,7 +43,8 @@
     "external_sea": {
         "proxy": "",
         "ioc_interval_min": 10,
-        "gloss_interval_hours": 12
+        "gloss_interval_hours": 12,
+        "sate_altimetry_dir": ""
     },
     "db": {
         "tide": {
@@ -52,13 +53,6 @@
             "user": "postgres",
             "password": "123456",
             "dbname": "tide_gauge"
-        },
-        "sea": {
-            "host": "localhost",
-            "port": "5432",
-            "user": "postgres",
-            "password": "123456",
-            "dbname": "sate_altimetry"
         }
     }
 }

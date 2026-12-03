@@ -1,26 +1,117 @@
 package controller
 
 import (
+	"compress/gzip"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+
+	"tide/internal/common"
 	"tide/tide_server/db"
+	"tide/tide_server/global"
 
 	"github.com/PuerkitoBio/goquery"
 )
 
+const sateAltimetryCacheControl = "public, max-age=2592000, immutable"
+
 func GetSateAltimetry(w http.ResponseWriter, r *http.Request) {
-	tn := r.URL.Query().Get("tableName")
-	if tn == "" {
+	tn := strings.TrimSpace(r.URL.Query().Get("tableName"))
+	if tn == "" || common.ContainsIllegalCharacter(tn) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	ss, err := db.GetSateAltimetry(tn)
-	if err != nil {
+	dir := strings.TrimSpace(global.Config.ExternalSea.SateAltimetryDir)
+	if dir == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	gzPath := filepath.Join(dir, tn+".json.gz")
+	if f, err := os.Open(gzPath); err == nil {
+		defer func() { _ = f.Close() }()
+		serveGzipJSONFile(w, r, f)
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		slog.Error("Failed to open satellite altimetry file", "path", gzPath, "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, ss)
+
+	plainPath := filepath.Join(dir, tn+".json")
+	f, err := os.Open(plainPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		slog.Error("Failed to open satellite altimetry file", "path", plainPath, "error", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", sateAltimetryCacheControl)
+	if info, err := f.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	}
+	_, _ = io.Copy(w, f)
+}
+
+func serveGzipJSONFile(w http.ResponseWriter, r *http.Request, f *os.File) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", sateAltimetryCacheControl)
+	w.Header().Add("Vary", "Accept-Encoding")
+
+	if acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		if info, err := f.Stat(); err == nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		}
+		_, _ = io.Copy(w, f)
+		return
+	}
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		slog.Error("Failed to decode gzip satellite altimetry file", "error", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = gz.Close() }()
+	_, _ = io.Copy(w, gz)
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, header := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(header, ",") {
+			token, params, _ := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(token), "gzip") {
+				continue
+			}
+			// Reject explicit q=0 (e.g. "gzip;q=0" or "gzip;q=0.0").
+			qZero := false
+			for _, param := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+						qZero = true
+					}
+				}
+			}
+			if !qZero {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func GetSeaLevel(w http.ResponseWriter, _ *http.Request) {

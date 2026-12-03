@@ -15,7 +15,6 @@ import (
 
 var (
 	TideDB *sql.DB
-	seaDB  *sql.DB
 )
 
 func openDB() error {
@@ -27,14 +26,6 @@ func openDB() error {
 	TideDB.SetMaxOpenConns(25)
 	TideDB.SetMaxIdleConns(10)
 	TideDB.SetConnMaxLifetime(30 * time.Minute)
-
-	seaDB, err = sql.Open("pgx", global.Config.Db.Sea.DSN(""))
-	if err != nil {
-		return err
-	}
-	seaDB.SetMaxOpenConns(10)
-	seaDB.SetMaxIdleConns(4)
-	seaDB.SetConnMaxLifetime(30 * time.Minute)
 	return nil
 }
 
@@ -65,7 +56,6 @@ func Init() {
 
 func CloseDB() {
 	_ = TideDB.Close()
-	_ = seaDB.Close()
 }
 
 func checkResult(res sql.Result, err error) (int64, error) {

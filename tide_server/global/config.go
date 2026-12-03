@@ -51,10 +51,10 @@ var Config struct {
 		Proxy              string `json:"proxy"`
 		IOCIntervalMin     int    `json:"ioc_interval_min"`
 		GlossIntervalHours int    `json:"gloss_interval_hours"`
+		SateAltimetryDir   string `json:"sate_altimetry_dir"`
 	} `json:"external_sea"`
 	Db struct {
 		Tide pgConfigStruct `json:"tide"`
-		Sea  pgConfigStruct `json:"sea"`
 	} `json:"db"`
 }
 
