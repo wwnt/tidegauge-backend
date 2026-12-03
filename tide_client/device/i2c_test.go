@@ -2,8 +2,7 @@ package device
 
 import (
 	"encoding/json"
-	"tide/common"
-	"tide/pkg"
+	"tide/internal/common"
 
 	"periph.io/x/conn/v3/i2c"
 )
@@ -23,7 +22,7 @@ func (testI2c) NewI2CDevice(_ i2c.Bus, rawConf json.RawMessage) common.StringMap
 			ItemName   string `json:"item_name"`
 		}
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	var info = make(map[string]map[string]string)
 	for _, item := range conf.Items {
 		MergeInfo(info, common.StringMapMap{item.DeviceName: {item.ItemType: item.ItemName}})

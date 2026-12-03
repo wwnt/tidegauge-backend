@@ -9,7 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
-	"tide/pkg"
+	"tide/internal/common"
 	"time"
 
 	"go.bug.st/serial"
@@ -104,7 +104,7 @@ func run() error {
 			}
 
 			if *debug {
-				log.Println(string(pkg.Printable(buf[:n])))
+				log.Println(string(common.Printable(buf[:n])))
 			}
 
 			_, err = uartConn.Write(buf[:n])

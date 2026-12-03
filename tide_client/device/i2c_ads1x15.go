@@ -4,8 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"tide/common"
-	"tide/pkg"
+	"tide/internal/common"
 
 	"periph.io/x/conn/v3/i2c"
 	"periph.io/x/conn/v3/physic"
@@ -31,7 +30,7 @@ func (ads1115) NewI2CDevice(bus i2c.Bus, rawConf json.RawMessage) common.StringM
 			ChB        float64         `json:"ch_b"`
 		}
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	dev, err := ads1x15.NewADS1115(bus, &ads1x15.Opts{I2cAddress: conf.Addr})
 	if err != nil {
 		slog.Error("Failed to create ADS1115 device", "i2c_address", conf.Addr, "error", err)

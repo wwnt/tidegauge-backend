@@ -1,4 +1,4 @@
-package project
+package lifecycle
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 )
 
 func TestLifecyclePhasesAndLIFOOrder(t *testing.T) {
-	lc := NewLifecycle(context.Background())
+	lc := New(context.Background())
 
 	var mu sync.Mutex
 	var events []string
@@ -64,7 +64,7 @@ func TestLifecyclePhasesAndLIFOOrder(t *testing.T) {
 }
 
 func TestLifecyclePanicAndErrorIsolation(t *testing.T) {
-	lc := NewLifecycle(context.Background())
+	lc := New(context.Background())
 
 	dbClosed := false
 	lc.OnCleanup("db", func(context.Context) error {
@@ -86,7 +86,7 @@ func TestLifecyclePanicAndErrorIsolation(t *testing.T) {
 }
 
 func TestLifecycleShutdownTimeoutStillRunsCleanup(t *testing.T) {
-	lc := NewLifecycle(context.Background())
+	lc := New(context.Background())
 
 	unblock := make(chan struct{})
 	defer close(unblock)
@@ -110,7 +110,7 @@ func TestLifecycleShutdownTimeoutStillRunsCleanup(t *testing.T) {
 }
 
 func TestLifecycleConcurrentRegistrationDuringShutdown(t *testing.T) {
-	lc := NewLifecycle(context.Background())
+	lc := New(context.Background())
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
@@ -131,7 +131,7 @@ func TestStartHeartbeatCleanAndAborted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lastActive")
 
 	// Fresh start should not trigger onAborted, and clean shutdown removes the file.
-	lc1 := NewLifecycle(context.Background())
+	lc1 := New(context.Background())
 	abortedCalled := false
 	require.NoError(t, StartHeartbeat(lc1, path, 20*time.Millisecond, func(time.Time) {
 		abortedCalled = true
@@ -148,7 +148,7 @@ func TestStartHeartbeatCleanAndAborted(t *testing.T) {
 	want := time.Unix(1700000000, 0)
 	require.NoError(t, os.WriteFile(path, []byte("1700000000"), 0644))
 
-	lc2 := NewLifecycle(context.Background())
+	lc2 := New(context.Background())
 	var got time.Time
 	require.NoError(t, StartHeartbeat(lc2, path, 20*time.Millisecond, func(ts time.Time) {
 		got = ts
@@ -158,7 +158,7 @@ func TestStartHeartbeatCleanAndAborted(t *testing.T) {
 
 	// Corrupt/empty file triggers onAborted with zero time without failing startup.
 	require.NoError(t, os.WriteFile(path, []byte(""), 0644))
-	lc3 := NewLifecycle(context.Background())
+	lc3 := New(context.Background())
 	got = time.Now()
 	require.NoError(t, StartHeartbeat(lc3, path, 20*time.Millisecond, func(ts time.Time) {
 		got = ts

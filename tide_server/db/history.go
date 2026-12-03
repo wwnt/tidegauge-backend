@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 
 	"github.com/google/uuid"
 )

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 
 	"github.com/stretchr/testify/assert"

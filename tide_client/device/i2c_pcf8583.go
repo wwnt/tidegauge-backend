@@ -3,8 +3,7 @@ package device
 import (
 	"encoding/json"
 	"log/slog"
-	"tide/common"
-	"tide/pkg"
+	"tide/internal/common"
 
 	"periph.io/x/conn/v3/i2c"
 )
@@ -33,7 +32,7 @@ func (pcf8583) NewI2CDevice(bus i2c.Bus, rawConf json.RawMessage) common.StringM
 		ResetC     bool   `json:"reset_c"`
 	}
 
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	d := i2c.Dev{Bus: bus, Addr: conf.Addr >> 1} //Saves device, prevents having to specify address everytime. ">> 1" convert to 7 bit.
 	if err := setRegister(d, locationControl, modeEventCounter); err != nil {
 		slog.Error("Failed to switch PCF8583 to event counter mode", "item_name", conf.ItemName, "error", err)

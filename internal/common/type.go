@@ -2,7 +2,7 @@ package common
 
 import (
 	"encoding/json"
-	"tide/pkg/custype"
+	"tide/internal/custype"
 
 	"github.com/google/uuid"
 )

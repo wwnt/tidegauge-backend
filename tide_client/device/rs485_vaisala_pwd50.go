@@ -5,9 +5,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/textline"
 )
 
@@ -17,14 +16,14 @@ func init() {
 
 type pwd50 struct{}
 
-func (pwd50) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (pwd50) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		ItemName   string `json:"item_name"`
 		DeviceName string `json:"device_name"`
 		Addr       string `json:"addr"`
 		Cron       string `json:"cron"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	session := textline.NewSession(bus)
 
 	var (
@@ -34,11 +33,11 @@ func (pwd50) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.Str
 	var job = func() *float64 {
 		line, err = session.ReadLine([]byte("\r\x05PW " + conf.Addr + " 0\r"))
 		if err != nil {
-			slog.Error("Failed to read line from PWD50 device", "error", err, "received", pkg.Printable([]byte(line)))
+			slog.Error("Failed to read line from PWD50 device", "error", err, "received", common.Printable([]byte(line)))
 			return nil
 		}
 		if len(line) != 25 {
-			slog.Error("Invalid line length received from PWD50 device", "received", pkg.Printable([]byte(line)), "length", len(line))
+			slog.Error("Invalid line length received from PWD50 device", "received", common.Printable([]byte(line)), "length", len(line))
 			return nil
 		}
 		status := line[8]
@@ -46,24 +45,24 @@ func (pwd50) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.Str
 			slog.Error("PWD50 device returned non-zero status", "status", string(status))
 			recv, err := session.CustomCommand([]byte("\r\x05PW " + conf.Addr + " 3\r"))
 			if err != nil {
-				slog.Error("Failed to send custom command to PWD50 device", "error", err, "received", pkg.Printable(recv))
+				slog.Error("Failed to send custom command to PWD50 device", "error", err, "received", common.Printable(recv))
 			} else {
-				slog.Info("Received response from PWD50 device", "received", pkg.Printable(recv))
+				slog.Info("Received response from PWD50 device", "received", common.Printable(recv))
 			}
 			return nil
 		}
 		val1 := strings.TrimSpace(line[9:16])
 		if len(val1) == 0 {
-			slog.Error("Empty value received from PWD50 device", "received", pkg.Printable([]byte(line)))
+			slog.Error("Empty value received from PWD50 device", "received", common.Printable([]byte(line)))
 			return nil
 		}
 		if val1[0] == '/' {
-			slog.Error("Invalid value format received from PWD50 device", "received", pkg.Printable([]byte(line)))
+			slog.Error("Invalid value format received from PWD50 device", "received", common.Printable([]byte(line)))
 			return nil
 		}
 		f, err := strconv.ParseFloat(val1, 64)
 		if err != nil {
-			slog.Error("Failed to parse float value from PWD50 device", "error", err, "received", pkg.Printable([]byte(line)))
+			slog.Error("Failed to parse float value from PWD50 device", "error", err, "received", common.Printable([]byte(line)))
 			return nil
 		}
 		return &f

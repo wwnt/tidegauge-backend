@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"

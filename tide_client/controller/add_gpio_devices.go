@@ -7,9 +7,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"tide/tide_client/device"
 
 	"github.com/warthog618/go-gpiocdev"
@@ -27,9 +26,9 @@ type gpioDevicesConfig struct {
 	} `json:"config"`
 }
 
-func newGpioConn(lc *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
+func newGpioConn(lc *lifecycle.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf gpioDevicesConfig
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	rpiGPIO, err := gpiocdev.NewChip(conf.Name)
 	if err != nil {

@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"tide/common"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
@@ -49,7 +49,7 @@ func TestMain(m *testing.M) {
 	}
 	// 测试不得访问外网（IOC/PSMSL）；禁用后台外网定时刷新。
 	disableExternalSeaRefresh = true
-	lc := project.NewLifecycle(context.Background())
+	lc := lifecycle.New(context.Background())
 	Init(lc)
 	err = userManager.AddUser(auth.User{
 		UserBaseInfo: auth.UserBaseInfo{

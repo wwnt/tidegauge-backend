@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/custype"
+	"tide/internal/lifecycle"
 	"tide/tide_client/db"
 	"tide/tide_client/device"
 	"tide/tide_client/global"
@@ -40,9 +40,9 @@ func GetRegConn(name string) any {
 	return connReg[name]
 }
 
-func Init(lc *project.Lifecycle) {
+func Init(lc *lifecycle.Lifecycle) {
 	if lc == nil {
-		lc = project.NewLifecycle(context.Background())
+		lc = lifecycle.New(context.Background())
 	}
 	db.Init()
 	lc.OnCleanup("sqlite", func(context.Context) error {
@@ -91,10 +91,10 @@ func Init(lc *project.Lifecycle) {
 	startGnssSync(lc)
 }
 
-func addDevices(lc *project.Lifecycle) []string {
+func addDevices(lc *lifecycle.Lifecycle) []string {
 	var info = stationInfo.Devices
 	for connType, files := range global.Config.Devices {
-		connFunc, ok := GetRegConn(connType).(func(*project.Lifecycle, json.RawMessage) common.StringMapMap)
+		connFunc, ok := GetRegConn(connType).(func(*lifecycle.Lifecycle, json.RawMessage) common.StringMapMap)
 		if !ok {
 			slog.Error("Unknown conn type in config", "conn_type", connType,
 				"known_types", []string{"uart", "tcp", "i2c", "gpio"})

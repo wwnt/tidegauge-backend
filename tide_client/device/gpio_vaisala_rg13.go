@@ -11,9 +11,8 @@ import (
 	"os"
 	"sync/atomic"
 	"syscall"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"time"
 
 	"github.com/warthog618/go-gpiocdev"
@@ -25,7 +24,7 @@ func init() {
 
 type rg13 struct{}
 
-func (rg13) NewGPIODevice(lc *project.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
+func (rg13) NewGPIODevice(lc *lifecycle.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		DeviceName string  `json:"device_name"`
 		Pin        int     `json:"pin"`
@@ -34,7 +33,7 @@ func (rg13) NewGPIODevice(lc *project.Lifecycle, gpio *gpiocdev.Chip, rawConf js
 		Resolution float64 `json:"resolution"`
 		ActiveLow  bool    `json:"active_low"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	if conf.Cron == "" {
 		conf.Cron = "@every 1m"
 	}

@@ -5,7 +5,7 @@ import (
 	"io"
 	"testing"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type stubConnCommon struct {
@@ -59,7 +59,7 @@ func TestAnalogReadWritesArduinoFrameAndParsesValue(t *testing.T) {
 	rawConn := &stubConnCommon{
 		readResults: []stubReadResult{{data: []byte("512\r\n")}},
 	}
-	session := NewSession(connWrap.NewBusWithQuietTime(rawConn, 0))
+	session := NewSession(connwrap.NewBusWithQuietTime(rawConn, 0))
 
 	got, err := session.AnalogRead(3)
 	if err != nil {

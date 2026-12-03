@@ -1,4 +1,4 @@
-package connWrap
+package connwrap
 
 import (
 	"errors"

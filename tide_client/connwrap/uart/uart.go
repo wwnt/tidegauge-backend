@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 	"time"
 
 	"go.bug.st/serial"
@@ -46,23 +46,23 @@ type Uart struct {
 	connClosed  bool
 	readTimeout time.Duration
 	inReconnect atomic.Bool
-	// reopenPause 是关闭旧端口到打开新端口之间的间隔，见 connWrap.ReopenPause。
+	// reopenPause 是关闭旧端口到打开新端口之间的间隔，见 connwrap.ReopenPause。
 	reopenPause time.Duration
 	// openPort 打开串口，nil 表示用 serial.Open。测试用它换掉真实串口。
 	openPort func(name string, mode *serial.Mode) (serial.Port, error)
 }
 
-var _ connWrap.Reopener = (*Uart)(nil)
+var _ connwrap.Reopener = (*Uart)(nil)
 
 // errPortClosed 表示端口已关闭、正在后台重连；调用方按一次普通的传输失败处理。
 var errPortClosed = fmt.Errorf("uart port is reconnecting: %w", os.ErrClosed)
 
-func StartUart(name string, readTimeout uint32, mode Mode) (connWrap.ConnCommon, error) {
+func StartUart(name string, readTimeout uint32, mode Mode) (connwrap.ConnCommon, error) {
 	c := &Uart{
 		portName:    name,
 		conn:        nil,
 		readTimeout: time.Duration(readTimeout) * time.Millisecond,
-		reopenPause: connWrap.ReopenPause,
+		reopenPause: connwrap.ReopenPause,
 		mode: serial.Mode{
 			BaudRate: mode.BaudRate,
 			DataBits: mode.DataBits,
@@ -95,7 +95,7 @@ func (c *Uart) reopenUntilSuccess() {
 	}
 }
 
-// Reopen 在后台关闭并重新打开串口，立即返回。实现 connWrap.Reopener。
+// Reopen 在后台关闭并重新打开串口，立即返回。实现 connwrap.Reopener。
 //
 // 读写出错时本类型会自己重连；这个入口留给上层处理"什么错都不报、但对端就是不回话"
 // 的情况：串口转接芯片的接收卡住，或者它后面的单片机死机，在这一侧看到的都只是超时。
@@ -170,7 +170,7 @@ func (c *Uart) Read(b []byte) (n int, err error) {
 	defer func() { c.handleErr(err) }()
 	n, err = conn.Read(b)
 	if n == 0 && err == nil {
-		return 0, connWrap.ErrTimeout
+		return 0, connwrap.ErrTimeout
 	}
 	return n, err
 }
@@ -204,7 +204,7 @@ func (c *Uart) ResetInputBuffer() (err error) {
 
 func (c *Uart) handleErr(err error) {
 	// os.ErrInvalid / errPortClosed 都表示"端口还没准备好"，重连已经在进行中，无需再触发。
-	if err == nil || errors.Is(err, connWrap.ErrTimeout) || errors.Is(err, os.ErrInvalid) || errors.Is(err, errPortClosed) {
+	if err == nil || errors.Is(err, connwrap.ErrTimeout) || errors.Is(err, os.ErrInvalid) || errors.Is(err, errPortClosed) {
 		return
 	}
 	// Any non-timeout I/O error means the port is no longer trustworthy.

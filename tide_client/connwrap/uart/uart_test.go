@@ -9,7 +9,7 @@ import (
 
 	"go.bug.st/serial"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 var errFakeClosed = errors.New("fake port closed")
@@ -222,7 +222,7 @@ func TestBusReopensSilentUart(t *testing.T) {
 			return newPort, nil
 		},
 	}
-	bus := connWrap.NewBusWithQuietTime(u, 0)
+	bus := connwrap.NewBusWithQuietTime(u, 0)
 
 	request := func() error {
 		bus.Lock()
@@ -235,17 +235,17 @@ func TestBusReopensSilentUart(t *testing.T) {
 		return err
 	}
 
-	for i := 1; i < connWrap.DefaultSilentRequestLimit; i++ {
-		if err := request(); !errors.Is(err, connWrap.ErrTimeout) {
+	for i := 1; i < connwrap.DefaultSilentRequestLimit; i++ {
+		if err := request(); !errors.Is(err, connwrap.ErrTimeout) {
 			t.Fatalf("request %d error = %v, want a timeout", i, err)
 		}
 	}
 	if opens.Load() != 0 || u.inReconnect.Load() {
-		t.Fatalf("port was reopened after only %d silent requests", connWrap.DefaultSilentRequestLimit-1)
+		t.Fatalf("port was reopened after only %d silent requests", connwrap.DefaultSilentRequestLimit-1)
 	}
 
-	if err := request(); !errors.Is(err, connWrap.ErrTimeout) {
-		t.Fatalf("request %d error = %v, want a timeout", connWrap.DefaultSilentRequestLimit, err)
+	if err := request(); !errors.Is(err, connwrap.ErrTimeout) {
+		t.Fatalf("request %d error = %v, want a timeout", connwrap.DefaultSilentRequestLimit, err)
 	}
 	waitForPort(t, u, newPort)
 
@@ -258,10 +258,10 @@ func TestBusReopensSilentUart(t *testing.T) {
 		t.Fatalf("port opened %d times, want 1", got)
 	}
 
-	if err := request(); !errors.Is(err, connWrap.ErrTimeout) {
+	if err := request(); !errors.Is(err, connwrap.ErrTimeout) {
 		t.Fatalf("request after reopen error = %v, want a timeout", err)
 	}
-	if oldWrites, newWrites := oldPort.writes.Load(), newPort.writes.Load(); oldWrites != int32(connWrap.DefaultSilentRequestLimit) || newWrites != 1 {
-		t.Fatalf("writes: old port %d, new port %d, want %d and 1", oldWrites, newWrites, connWrap.DefaultSilentRequestLimit)
+	if oldWrites, newWrites := oldPort.writes.Load(), newPort.writes.Load(); oldWrites != int32(connwrap.DefaultSilentRequestLimit) || newWrites != 1 {
+		t.Fatalf("writes: old port %d, new port %d, want %d and 1", oldWrites, newWrites, connwrap.DefaultSilentRequestLimit)
 	}
 }

@@ -1,4 +1,4 @@
-package project
+package lifecycle
 
 import (
 	"context"
@@ -48,8 +48,8 @@ type Lifecycle struct {
 	shutdownErr error
 }
 
-// NewLifecycle creates a Lifecycle whose Context derives from parent.
-func NewLifecycle(parent context.Context) *Lifecycle {
+// New creates a Lifecycle whose Context derives from parent.
+func New(parent context.Context) *Lifecycle {
 	if parent == nil {
 		parent = context.Background()
 	}

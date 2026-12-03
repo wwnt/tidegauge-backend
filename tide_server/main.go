@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"tide/pkg/project"
+	"tide/internal/lifecycle"
 	"tide/tide_server/controller"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
@@ -68,8 +68,8 @@ func main() {
 		return
 	}
 
-	lc := project.NewLifecycle(context.Background())
-	if err := project.StartHeartbeat(lc, "lastActive", 30*time.Second, func(t time.Time) {
+	lc := lifecycle.New(context.Background())
+	if err := lifecycle.StartHeartbeat(lc, "lastActive", 30*time.Second, func(t time.Time) {
 		slog.Info("update running status", "status", "aborted", "at", t)
 	}); err != nil {
 		log.Fatal(err)

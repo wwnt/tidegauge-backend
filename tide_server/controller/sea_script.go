@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"tide/pkg/project"
+	"tide/internal/lifecycle"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
 
@@ -158,7 +158,7 @@ func newExternalSeaSyncer(client *http.Client, iocInterval, glossInterval time.D
 // startExternalSeaRefresh 按各自独立的周期启动 IOC 与 GLOSS 后台刷新协程。
 // 两个抓取函数解析的是第三方网页/XML，格式随时可能变；任何一次 panic 都只应让这一轮失败，
 // 不能让整个服务进程退出。
-func startExternalSeaRefresh(lc *project.Lifecycle) {
+func startExternalSeaRefresh(lc *lifecycle.Lifecycle) {
 	iocInterval := time.Duration(global.Config.ExternalSea.IOCIntervalMin) * time.Minute
 	glossInterval := time.Duration(global.Config.ExternalSea.GlossIntervalHours) * time.Hour
 	syncer := newExternalSeaSyncer(getExternalHTTPClient(), iocInterval, glossInterval)

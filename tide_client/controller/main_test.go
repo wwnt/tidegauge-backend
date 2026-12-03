@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"tide/common"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"tide/tide_client/db"
 	"tide/tide_client/global"
 )
@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 	db.Init()
 	db.InitDB()
 
-	lc := project.NewLifecycle(context.Background())
+	lc := lifecycle.New(context.Background())
 	notifyCh = make(chan struct{}, 1)
 	lc.Go("receive-data", func(ctx context.Context) {
 		receiveData(ctx, notifyCh)

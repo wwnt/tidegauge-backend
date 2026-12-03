@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/sdi12"
 )
 
@@ -24,7 +24,7 @@ func TestSE200ReadOnceVerifiesByReReadAndAppliesCorrection(t *testing.T) {
 			[]byte("2+01.500\r\n"),    // 2D0! pass 3: tie-breaker confirms 1.500
 		},
 	}
-	session := sdi12.NewSession(connWrap.NewBusWithQuietTime(conn, 0), sdi12.ModeArduino)
+	session := sdi12.NewSession(connwrap.NewBusWithQuietTime(conn, 0), sdi12.ModeArduino)
 
 	got := d.readOnce(session, "2", 7, 0.25, 0)
 	if got == nil {

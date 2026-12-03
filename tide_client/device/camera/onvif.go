@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"tide/pkg/net/digest"
+	"tide/internal/digest"
 )
 
 const (

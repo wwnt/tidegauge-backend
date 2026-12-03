@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 	"time"
 	"unsafe"
 )
@@ -24,9 +24,9 @@ type Tcp struct {
 	inReconnect atomic.Bool
 }
 
-var _ connWrap.Reopener = (*Tcp)(nil)
+var _ connwrap.Reopener = (*Tcp)(nil)
 
-func StartTcp(addr string, readTimeout uint32) (connWrap.ConnCommon, error) {
+func StartTcp(addr string, readTimeout uint32) (connwrap.ConnCommon, error) {
 	c := &Tcp{
 		addr:        addr,
 		conn:        nil,
@@ -46,8 +46,8 @@ func (c *Tcp) reopenUntilSuccess() {
 	if conn := c.loadConn(); conn != nil {
 		_ = conn.Close()
 		// 对端的串口转发程序在连接断开时关闭串口、新连接进来时再打开；
-		// 留出间隔的原因见 connWrap.ReopenPause。
-		time.Sleep(connWrap.ReopenPause)
+		// 留出间隔的原因见 connwrap.ReopenPause。
+		time.Sleep(connwrap.ReopenPause)
 	}
 	for {
 		if err := c.open(); err != nil {
@@ -61,9 +61,9 @@ func (c *Tcp) reopenUntilSuccess() {
 	}
 }
 
-// Reopen 在后台断开并重新建立连接，立即返回。实现 connWrap.Reopener。
+// Reopen 在后台断开并重新建立连接，立即返回。实现 connwrap.Reopener。
 //
-// 用于"读写都不报错、但对端一直不回话"的情况，见 connWrap.Bus。对端是串口转发程序时，
+// 用于"读写都不报错、但对端一直不回话"的情况，见 connwrap.Bus。对端是串口转发程序时，
 // 重新连接会让它重新打开串口，效果与直连串口时重开端口相同。
 func (c *Tcp) Reopen(reason string) {
 	slog.Warn("Reconnecting TCP endpoint", "addr", c.addr, "reason", reason)
@@ -116,7 +116,7 @@ func (c *Tcp) Read(b []byte) (n int, err error) {
 	_ = conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 	n, err = conn.Read(b)
 	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
-		return 0, connWrap.ErrTimeout
+		return 0, connwrap.ErrTimeout
 	}
 	return n, err
 }
@@ -170,7 +170,7 @@ func (c *Tcp) ResetInputBuffer() (err error) {
 }
 
 func (c *Tcp) handleErr(err error) {
-	if err == nil || errors.Is(err, connWrap.ErrTimeout) {
+	if err == nil || errors.Is(err, connwrap.ErrTimeout) {
 		return
 	}
 	go c.reopenUntilSuccess()

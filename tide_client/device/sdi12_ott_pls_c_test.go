@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/sdi12"
 )
 
@@ -181,7 +181,7 @@ func TestPLSCReadOnceUsesCRCAndRetriesCorruptedFrame(t *testing.T) {
 			d1Good,               // 1D1! attempt 1: valid
 		},
 	}
-	session := sdi12.NewSession(connWrap.NewBusWithQuietTime(conn, 0), sdi12.ModeArduino)
+	session := sdi12.NewSession(connwrap.NewBusWithQuietTime(conn, 0), sdi12.ModeArduino)
 
 	got := d.readOnce(session, "1", 4, 0)
 	if got == nil {

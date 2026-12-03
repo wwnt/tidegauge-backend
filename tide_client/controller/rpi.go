@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/tide_client/device"
 	"tide/tide_client/global"
 )

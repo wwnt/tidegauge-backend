@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 	"tide/tide_server/global"

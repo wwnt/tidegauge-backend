@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"net"
 	"testing"
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/db"
 )
 

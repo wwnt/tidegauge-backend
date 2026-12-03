@@ -6,8 +6,8 @@ import (
 	"os"
 	"testing"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/tide_server/global"
 	"tide/tide_server/test"
 

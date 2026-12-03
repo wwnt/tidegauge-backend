@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"math"
 	"strconv"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/modbusrtu"
 )
 
@@ -17,14 +17,14 @@ func init() {
 
 type vegaPULS61 struct{}
 
-func (vegaPULS61) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) map[string]map[string]string {
+func (vegaPULS61) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) map[string]map[string]string {
 	var conf struct {
 		DeviceName string `json:"device_name"`
 		Addr       byte   `json:"addr"`
 		Cron       string `json:"cron"`
 		ItemName   string `json:"item_name"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	var (
 		err     error

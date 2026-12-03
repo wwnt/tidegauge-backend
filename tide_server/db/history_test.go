@@ -3,7 +3,7 @@ package db
 import (
 	"time"
 
-	"tide/pkg/custype"
+	"tide/internal/custype"
 
 	"github.com/google/uuid"
 )

@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
-	"tide/pkg/project"
-	"tide/pkg/pubsub"
+	"tide/internal/common"
+	"tide/internal/custype"
+	"tide/internal/lifecycle"
+	"tide/internal/pubsub"
 	"tide/tide_server/auth"
 	"tide/tide_server/auth/permission"
 	"tide/tide_server/auth/usermanager"
@@ -29,7 +29,7 @@ import (
 var (
 	editMu sync.Mutex
 
-	serverLifecycle *project.Lifecycle
+	serverLifecycle *lifecycle.Lifecycle
 
 	hub *SyncHub
 
@@ -51,9 +51,9 @@ const (
 	schemaDefaultAdminPassword = "123456"
 )
 
-func Init(lc *project.Lifecycle) {
+func Init(lc *lifecycle.Lifecycle) {
 	if lc == nil {
-		lc = project.NewLifecycle(context.Background())
+		lc = lifecycle.New(context.Background())
 	}
 	serverLifecycle = lc
 

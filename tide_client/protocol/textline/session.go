@@ -6,15 +6,15 @@ import (
 	"fmt"
 	"time"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type Session struct {
-	bus               *connWrap.Bus
+	bus               *connwrap.Bus
 	customCommandWait time.Duration
 }
 
-func NewSession(bus *connWrap.Bus) *Session {
+func NewSession(bus *connwrap.Bus) *Session {
 	return &Session{
 		bus:               bus,
 		customCommandWait: time.Second,
@@ -37,10 +37,10 @@ func (s *Session) Scan(input []byte, outputF string, v ...any) (err error) {
 	defer s.bus.Unlock()
 
 	if _, writeErr := s.bus.Write(input); writeErr != nil {
-		return &connWrap.Error{Type: connWrap.ErrIO, Send: input, Err: writeErr}
+		return &connwrap.Error{Type: connwrap.ErrIO, Send: input, Err: writeErr}
 	}
 	if _, scanErr := fmt.Fscanf(s.bus, outputF, v...); scanErr != nil {
-		return &connWrap.Error{Type: connWrap.ErrParse, Send: input, Err: scanErr}
+		return &connwrap.Error{Type: connwrap.ErrParse, Send: input, Err: scanErr}
 	}
 	return nil
 }
@@ -61,7 +61,7 @@ func (s *Session) CustomCommand(input []byte) (received []byte, err error) {
 			received = append(received, buf[:n]...)
 		}
 		if readErr != nil {
-			if errors.Is(readErr, connWrap.ErrTimeout) && len(received) > 0 {
+			if errors.Is(readErr, connwrap.ErrTimeout) && len(received) > 0 {
 				return received, nil
 			}
 			return received, readErr

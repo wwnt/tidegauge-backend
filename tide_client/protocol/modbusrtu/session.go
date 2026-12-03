@@ -3,15 +3,15 @@ package modbusrtu
 import (
 	"github.com/wwnt/modbus"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type Session struct {
-	bus    *connWrap.Bus
+	bus    *connwrap.Bus
 	client modbus.Client
 }
 
-func NewSession(bus *connWrap.Bus, slaveID byte) *Session {
+func NewSession(bus *connwrap.Bus, slaveID byte) *Session {
 	handler := modbus.NewRTUClientHandler(bus)
 	handler.SlaveId = slaveID
 	handler.BaudRate = bus.SerialBaudRate()

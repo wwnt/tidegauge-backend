@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/global"
 	"tide/tide_server/test"
 

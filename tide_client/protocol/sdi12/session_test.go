@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type stubConnCommon struct {
@@ -82,8 +82,8 @@ func withCRC(body string) []byte {
 	return out
 }
 
-func fastSession(conn connWrap.ConnCommon, mode Mode) *Session {
-	s := NewSession(connWrap.NewBusWithQuietTime(conn, 0), mode)
+func fastSession(conn connwrap.ConnCommon, mode Mode) *Session {
+	s := NewSession(connwrap.NewBusWithQuietTime(conn, 0), mode)
 	s.errorSettleDelay = 0
 	return s
 }
@@ -98,7 +98,7 @@ func waitForWrite(t *testing.T, rawConn *stubConnCommon) {
 	}
 }
 
-func waitForBusUnlock(t *testing.T, bus *connWrap.Bus) time.Duration {
+func waitForBusUnlock(t *testing.T, bus *connwrap.Bus) time.Duration {
 	t.Helper()
 
 	locked := make(chan time.Duration, 1)
@@ -251,7 +251,7 @@ func TestConcurrentMeasurementHoldsBusAfterParseError(t *testing.T) {
 		},
 		writeSignal: make(chan struct{}, 2),
 	}
-	session := NewSession(connWrap.NewBusWithQuietTime(rawConn, 0), ModeNative)
+	session := NewSession(connwrap.NewBusWithQuietTime(rawConn, 0), ModeNative)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -267,7 +267,7 @@ func TestConcurrentMeasurementHoldsBusAfterParseError(t *testing.T) {
 	if err == nil {
 		t.Fatal("ConcurrentMeasurement returned nil error, want parse error")
 	}
-	if errors.Is(err, connWrap.ErrTimeout) {
+	if errors.Is(err, connwrap.ErrTimeout) {
 		t.Fatalf("ConcurrentMeasurement returned timeout error, want non-timeout parse error: %v", err)
 	}
 	if lockedAfter < 800*time.Millisecond {
@@ -284,7 +284,7 @@ func TestGetDataHoldsBusAfterParseError(t *testing.T) {
 		},
 		writeSignal: make(chan struct{}, 3),
 	}
-	session := NewSession(connWrap.NewBusWithQuietTime(rawConn, 0), ModeNative)
+	session := NewSession(connwrap.NewBusWithQuietTime(rawConn, 0), ModeNative)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -301,7 +301,7 @@ func TestGetDataHoldsBusAfterParseError(t *testing.T) {
 	if err == nil {
 		t.Fatal("GetData returned nil error, want parse error")
 	}
-	if errors.Is(err, connWrap.ErrTimeout) {
+	if errors.Is(err, connwrap.ErrTimeout) {
 		t.Fatalf("GetData returned timeout error, want non-timeout parse error: %v", err)
 	}
 	if lockedAfter < 800*time.Millisecond {
@@ -321,24 +321,24 @@ func (c *reopenableConn) Reopen(string) { c.reopens++ }
 // 连续 DefaultSilentRequestLimit 次之后必须要求传输层重开端口，否则会一直超时到进程重启。
 func TestConcurrentMeasurementReopensTransportThatStoppedAnswering(t *testing.T) {
 	rawConn := &reopenableConn{}
-	for range connWrap.DefaultSilentRequestLimit {
-		rawConn.readResults = append(rawConn.readResults, stubReadResult{err: connWrap.ErrTimeout})
+	for range connwrap.DefaultSilentRequestLimit {
+		rawConn.readResults = append(rawConn.readResults, stubReadResult{err: connwrap.ErrTimeout})
 	}
-	session := NewSession(connWrap.NewBusWithQuietTime(rawConn, 0), ModeArduino)
+	session := NewSession(connwrap.NewBusWithQuietTime(rawConn, 0), ModeArduino)
 
-	for attempt := 1; attempt <= connWrap.DefaultSilentRequestLimit; attempt++ {
+	for attempt := 1; attempt <= connwrap.DefaultSilentRequestLimit; attempt++ {
 		err := session.ConcurrentMeasurement(MeasureOptions{
 			Addr:          "1",
 			ExtraWakeTime: 4,
 			UseCRC:        true,
 			ExpectedAck:   "100505",
 		})
-		if !errors.Is(err, connWrap.ErrTimeout) {
+		if !errors.Is(err, connwrap.ErrTimeout) {
 			t.Fatalf("attempt %d: error = %v, want a timeout", attempt, err)
 		}
 
 		wantReopens := 0
-		if attempt == connWrap.DefaultSilentRequestLimit {
+		if attempt == connwrap.DefaultSilentRequestLimit {
 			wantReopens = 1
 		}
 		if rawConn.reopens != wantReopens {
@@ -363,7 +363,7 @@ func TestMeasureRecoversFromCorruptedAckAndCRCFrameErrors(t *testing.T) {
 			{data: []byte("109505\r\n")},         // corrupted ttt on 1CC! -> retry
 			{data: []byte("\x00\xfe100505\r\n")}, // leading noise + valid ack
 			{data: d0BadCRC},                     // 1D0! attempt 1: CRC mismatch -> retry
-			{err: connWrap.ErrTimeout},           // 1D0! attempt 2: lost command -> retry
+			{err: connwrap.ErrTimeout},           // 1D0! attempt 2: lost command -> retry
 			{data: d0Good},                       // 1D0! attempt 3: valid
 			{data: d1WithLeadingNoise},           // 1D1! attempt 1: leading noise stripped + CRC ok
 		},
@@ -595,7 +595,7 @@ func (c *dynamicConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.pending) == 0 {
-		return 0, connWrap.ErrTimeout
+		return 0, connwrap.ErrTimeout
 	}
 	n := copy(p, c.pending)
 	c.pending = c.pending[n:]

@@ -3,8 +3,8 @@ package controller
 import (
 	"fmt"
 	"net/http"
-	"tide/common"
-	"tide/pkg/pubsub"
+	"tide/internal/common"
+	"tide/internal/pubsub"
 )
 
 func addAuthorization(req *http.Request, token string) {

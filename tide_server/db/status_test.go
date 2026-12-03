@@ -3,8 +3,8 @@ package db
 import (
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 )
 
 func (s *dbSuite) TestGetItemStatusLogs() {

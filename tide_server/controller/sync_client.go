@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"tide/internal/lifecycle"
 	"tide/internal/upstreamauth"
-	"tide/pkg/project"
 	"tide/tide_server/db"
 	"tide/tide_server/relay"
 
@@ -27,7 +27,7 @@ type upstreamSyncState struct {
 	cancel     context.CancelFunc
 }
 
-func startSync(lc *project.Lifecycle, upstreamCfg db.Upstream) {
+func startSync(lc *lifecycle.Lifecycle, upstreamCfg db.Upstream) {
 	parent := context.Background()
 	if lc != nil {
 		parent = lc.Context()

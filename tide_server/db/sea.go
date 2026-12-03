@@ -5,7 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
-	"tide/common"
+	"tide/internal/common"
 )
 
 func GetSeaLevel() (any, error) {

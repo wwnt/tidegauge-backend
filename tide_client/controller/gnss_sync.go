@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"tide/pkg/project"
+	"tide/internal/lifecycle"
 	"tide/tide_client/global"
 	"tide/tide_client/gnss"
 )
@@ -19,7 +19,7 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func startGnssSync(lc *project.Lifecycle) {
+func startGnssSync(lc *lifecycle.Lifecycle) {
 	rc := global.Config.Gnss.Receiver
 	if strings.TrimSpace(rc.URL) == "" {
 		return

@@ -6,9 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"tide/tide_client/device"
 
 	"periph.io/x/host/v3/sysfs"
@@ -26,9 +25,9 @@ type i2cDeviceConfig struct {
 	} `json:"config"`
 }
 
-func newI2cConn(lc *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
+func newI2cConn(lc *lifecycle.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf i2cDeviceConfig
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	bus, err := sysfs.NewI2C(conf.BusNumber)
 	if err != nil {

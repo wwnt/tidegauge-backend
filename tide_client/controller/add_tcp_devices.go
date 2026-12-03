@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
-	"tide/tide_client/connWrap"
-	"tide/tide_client/connWrap/tcp"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
+	"tide/tide_client/connwrap"
+	"tide/tide_client/connwrap/tcp"
 	"tide/tide_client/device"
 )
 
@@ -23,16 +22,16 @@ type tcpDeviceConfig struct {
 	Config      json.RawMessage `json:"config"`
 }
 
-func newTcpConn(_ *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
+func newTcpConn(_ *lifecycle.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf tcpDeviceConfig
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	connCommon, err := tcp.StartTcp(conf.Addr, conf.ReadTimeout)
 	if err != nil {
 		slog.Error("Connecting", "tcp", conf.Addr, "error", err)
 		os.Exit(1)
 	}
-	bus := connWrap.NewBus(connCommon)
+	bus := connwrap.NewBus(connCommon)
 	slog.Info("Connection manager started", "tcp", conf.Addr)
 
 	subInfo := device.MustBusDevice(conf.Model).NewBusDevice(bus, conf.Config)

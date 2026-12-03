@@ -5,9 +5,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/textline"
 )
 
@@ -19,14 +18,14 @@ type wmt700 struct{}
 
 var wmt700Items = map[string]int{"wind_speed": 0, "wind_direction": 1}
 
-func (wmt700) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (wmt700) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		DeviceName string            `json:"device_name"`
 		Addr       string            `json:"addr"`
 		Cron       string            `json:"cron"`
 		Items      map[string]string `json:"items"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	session := textline.NewSession(bus)
 
 	var (

@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 

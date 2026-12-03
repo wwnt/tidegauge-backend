@@ -1,7 +1,7 @@
 package db
 
 import (
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 
 	"github.com/google/uuid"

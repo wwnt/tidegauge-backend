@@ -4,8 +4,8 @@ import (
 	"database/sql"
 	"strconv"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 
 	"github.com/google/uuid"
 )

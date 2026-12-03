@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 
-	"tide/common"
+	"tide/internal/common"
 )
 
 const (

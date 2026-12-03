@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 	"tide/internal/upstreamauth"
 	"tide/tide_server/auth"

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"tide/pkg/pubsub"
+	"tide/internal/pubsub"
 )
 
 func TestSyncHub_NewSubscriber_NilMessageDoesNotStopWriterLoop(t *testing.T) {

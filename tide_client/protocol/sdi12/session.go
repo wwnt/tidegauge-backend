@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"time"
 
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 )
 
 type Mode int
@@ -51,7 +51,7 @@ type DataOptions struct {
 }
 
 type Session struct {
-	bus               *connWrap.Bus
+	bus               *connwrap.Bus
 	mode              Mode
 	maxLineBytes      int
 	errorSettleDelay  time.Duration
@@ -59,7 +59,7 @@ type Session struct {
 	dataFrameAttempts int
 }
 
-func NewSession(bus *connWrap.Bus, mode Mode) *Session {
+func NewSession(bus *connwrap.Bus, mode Mode) *Session {
 	return &Session{
 		bus:               bus,
 		mode:              mode,
@@ -74,7 +74,7 @@ func (s *Session) unlockBus(err *error) {
 	// A malformed SDI-12 reply may still be draining from the sensor after
 	// parsing fails. Keep the bus reserved long enough for that tail to end
 	// before another device starts its next exchange.
-	if err != nil && *err != nil && !errors.Is(*err, connWrap.ErrTimeout) {
+	if err != nil && *err != nil && !errors.Is(*err, connwrap.ErrTimeout) {
 		time.Sleep(s.errorSettleDelay)
 	}
 	s.bus.Unlock()
@@ -85,13 +85,13 @@ func (s *Session) unlockBus(err *error) {
 // SDI-12 line cannot interleave commands, wake breaks, or service requests.
 func (s *Session) Measure(mOpts MeasureOptions, dOpts DataOptions) (values []*float64, err error) {
 	if len(mOpts.Addr) != 1 {
-		return nil, &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", mOpts.Addr)}
+		return nil, &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", mOpts.Addr)}
 	}
 	if len(dOpts.Addr) != 1 {
-		return nil, &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", dOpts.Addr)}
+		return nil, &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", dOpts.Addr)}
 	}
 	if dOpts.ResultsExpected <= 0 {
-		return nil, &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid expected result count %d", dOpts.ResultsExpected)}
+		return nil, &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid expected result count %d", dOpts.ResultsExpected)}
 	}
 
 	s.bus.Lock()
@@ -111,7 +111,7 @@ func (s *Session) Measure(mOpts MeasureOptions, dOpts DataOptions) (values []*fl
 // opts.Wait before returning.
 func (s *Session) ConcurrentMeasurement(opts MeasureOptions) (err error) {
 	if len(opts.Addr) != 1 {
-		return &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", opts.Addr)}
+		return &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", opts.Addr)}
 	}
 
 	{
@@ -131,10 +131,10 @@ func (s *Session) ConcurrentMeasurement(opts MeasureOptions) (err error) {
 // GetData reads buffered values via aD0!..aD9! after a measurement completes.
 func (s *Session) GetData(opts DataOptions) (values []*float64, err error) {
 	if len(opts.Addr) != 1 {
-		return nil, &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", opts.Addr)}
+		return nil, &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid SDI-12 address %q", opts.Addr)}
 	}
 	if opts.ResultsExpected <= 0 {
-		return nil, &connWrap.Error{Type: connWrap.ErrDevice, Err: fmt.Errorf("invalid expected result count %d", opts.ResultsExpected)}
+		return nil, &connwrap.Error{Type: connwrap.ErrDevice, Err: fmt.Errorf("invalid expected result count %d", opts.ResultsExpected)}
 	}
 
 	s.bus.Lock()
@@ -192,7 +192,7 @@ func (s *Session) measureLocked(opts MeasureOptions) error {
 		needSettle = false
 
 		if _, writeErr := s.bus.Write(input); writeErr != nil {
-			return &connWrap.Error{Type: connWrap.ErrIO, Send: input, Err: writeErr}
+			return &connwrap.Error{Type: connwrap.ErrIO, Send: input, Err: writeErr}
 		}
 
 		rawAck, readErr := s.readLine()
@@ -201,19 +201,19 @@ func (s *Session) measureLocked(opts MeasureOptions) error {
 				// Pure silence (e.g. ErrTimeout with 0 bytes) or immediate I/O error:
 				// do not retry here so Bus.silentRequests counts one silent exchange
 				// per poll and triggers automatic reopen at DefaultSilentRequestLimit.
-				return &connWrap.Error{Type: connWrap.ErrIO, Send: input, Err: readErr}
+				return &connwrap.Error{Type: connwrap.ErrIO, Send: input, Err: readErr}
 			}
 			// Partial bytes arrived before timeout/EOF/overflow: bus noise corrupted the frame.
-			lastErr = &connWrap.Error{
-				Type:     connWrap.ErrParse,
+			lastErr = &connwrap.Error{
+				Type:     connwrap.ErrParse,
 				Send:     input,
 				Received: rawAck,
 				Err:      fmt.Errorf("incomplete ack (raw=%x): %w", rawAck, readErr),
 			}
-			if !errors.Is(readErr, connWrap.ErrTimeout) && !errors.Is(readErr, errLineTooLong) {
+			if !errors.Is(readErr, connwrap.ErrTimeout) && !errors.Is(readErr, errLineTooLong) {
 				return lastErr
 			}
-			needSettle = !errors.Is(readErr, connWrap.ErrTimeout)
+			needSettle = !errors.Is(readErr, connwrap.ErrTimeout)
 			if attempt < maxAttempts {
 				slog.Debug("Retrying SDI-12 measurement after incomplete ack",
 					"addr", opts.Addr, "cmd", cmd, "attempt", attempt, "error", lastErr)
@@ -223,11 +223,11 @@ func (s *Session) measureLocked(opts MeasureOptions) error {
 
 		stripped, ok := matchAckLine(rawAck, opts.ExpectedAck)
 		if !ok {
-			lastErr = &connWrap.Error{
-				Type:     connWrap.ErrParse,
+			lastErr = &connwrap.Error{
+				Type:     connwrap.ErrParse,
 				Send:     input,
 				Received: rawAck,
-				Err:      fmt.Errorf("unexpected ack %q (raw=%x), want %q", pkg.Printable(rawAck), rawAck, opts.ExpectedAck),
+				Err:      fmt.Errorf("unexpected ack %q (raw=%x), want %q", common.Printable(rawAck), rawAck, opts.ExpectedAck),
 			}
 			if attempt < maxAttempts {
 				slog.Debug("Retrying SDI-12 measurement after corrupted ack",
@@ -243,21 +243,21 @@ func (s *Session) measureLocked(opts MeasureOptions) error {
 		if opts.ExpectServiceRequest {
 			rawSR, srErr := s.readLine()
 			if srErr != nil {
-				errType := connWrap.ErrIO
+				errType := connwrap.ErrIO
 				if len(rawSR) > 0 {
-					errType = connWrap.ErrParse
+					errType = connwrap.ErrParse
 				}
-				lastErr = &connWrap.Error{
+				lastErr = &connwrap.Error{
 					Type:     errType,
 					Send:     input,
 					Received: rawSR,
 					Err:      fmt.Errorf("service request failed (raw=%x): %w", rawSR, srErr),
 				}
 				// Stop immediately on non-timeout transport errors with 0 bytes (e.g. closed port/EOF).
-				if len(rawSR) == 0 && !errors.Is(srErr, connWrap.ErrTimeout) {
+				if len(rawSR) == 0 && !errors.Is(srErr, connwrap.ErrTimeout) {
 					return lastErr
 				}
-				needSettle = !errors.Is(srErr, connWrap.ErrTimeout)
+				needSettle = !errors.Is(srErr, connwrap.ErrTimeout)
 				if attempt < maxAttempts {
 					slog.Debug("Retrying SDI-12 measurement after service request error",
 						"addr", opts.Addr, "cmd", cmd, "attempt", attempt, "error", lastErr)
@@ -266,11 +266,11 @@ func (s *Session) measureLocked(opts MeasureOptions) error {
 			}
 			srStripped, srOK := matchAckLine(rawSR, opts.Addr)
 			if !srOK {
-				lastErr = &connWrap.Error{
-					Type:     connWrap.ErrParse,
+				lastErr = &connwrap.Error{
+					Type:     connwrap.ErrParse,
 					Send:     input,
 					Received: rawSR,
-					Err:      fmt.Errorf("unexpected service request %q (raw=%x), want %q", pkg.Printable(rawSR), rawSR, opts.Addr),
+					Err:      fmt.Errorf("unexpected service request %q (raw=%x), want %q", common.Printable(rawSR), rawSR, opts.Addr),
 				}
 				if attempt < maxAttempts {
 					slog.Debug("Retrying SDI-12 measurement after corrupted service request",
@@ -329,8 +329,8 @@ func (s *Session) getDataLocked(opts DataOptions) ([]*float64, error) {
 		slog.Info("SDI-12 tie-breaker matched pass 2", "addr", opts.Addr, "values", pass2)
 		return floatSliceToPtrs(pass2), nil
 	}
-	return nil, &connWrap.Error{
-		Type: connWrap.ErrParse,
+	return nil, &connwrap.Error{
+		Type: connwrap.ErrParse,
 		Err:  fmt.Errorf("conflicting SDI-12 readings across 3 reads: %v, %v, %v", pass1, pass2, pass3),
 	}
 }
@@ -355,29 +355,29 @@ func (s *Session) readDataPass(opts DataOptions, isVerifyPass bool) (values []fl
 			needSettle = false
 
 			if _, writeErr := s.bus.Write(input); writeErr != nil {
-				return nil, false, &connWrap.Error{Type: connWrap.ErrIO, Send: input, Err: writeErr}
+				return nil, false, &connwrap.Error{Type: connwrap.ErrIO, Send: input, Err: writeErr}
 			}
 
 			raw, readErr := s.readLine()
 			if readErr != nil {
-				if !errors.Is(readErr, connWrap.ErrTimeout) && len(raw) == 0 {
-					return nil, false, &connWrap.Error{Type: connWrap.ErrIO, Send: input, Err: readErr}
+				if !errors.Is(readErr, connwrap.ErrTimeout) && len(raw) == 0 {
+					return nil, false, &connwrap.Error{Type: connwrap.ErrIO, Send: input, Err: readErr}
 				}
-				errType := connWrap.ErrIO
+				errType := connwrap.ErrIO
 				if len(raw) > 0 {
-					errType = connWrap.ErrParse
+					errType = connwrap.ErrParse
 				}
-				lastErr = &connWrap.Error{
+				lastErr = &connwrap.Error{
 					Type:     errType,
 					Send:     input,
 					Received: raw,
 					Err:      fmt.Errorf("incomplete data frame (raw=%x): %w", raw, readErr),
 				}
 				// Stop immediately on non-timeout transport errors (e.g. closed port / EOF).
-				if !errors.Is(readErr, connWrap.ErrTimeout) && !errors.Is(readErr, errLineTooLong) {
+				if !errors.Is(readErr, connwrap.ErrTimeout) && !errors.Is(readErr, errLineTooLong) {
 					return nil, false, lastErr
 				}
-				needSettle = !errors.Is(readErr, connWrap.ErrTimeout)
+				needSettle = !errors.Is(readErr, connwrap.ErrTimeout)
 				if attempt < maxAttempts {
 					slog.Debug("Retrying SDI-12 data frame after read error",
 						"addr", opts.Addr, "cmd", cmd, "attempt", attempt, "error", lastErr)
@@ -390,8 +390,8 @@ func (s *Session) readDataPass(opts DataOptions, isVerifyPass bool) (values []fl
 				if isVerifyPass && emptyCount >= 2 {
 					return nil, true, nil
 				}
-				lastErr = &connWrap.Error{
-					Type:     connWrap.ErrParse,
+				lastErr = &connwrap.Error{
+					Type:     connwrap.ErrParse,
 					Send:     input,
 					Received: raw,
 					Err:      fmt.Errorf("empty data response (raw=%x)", raw),
@@ -405,8 +405,8 @@ func (s *Session) readDataPass(opts DataOptions, isVerifyPass bool) (values []fl
 
 			parsed, stripped, parseErr := parseDataLine(raw, addrByte, opts.UseCRC)
 			if parseErr != nil {
-				lastErr = &connWrap.Error{
-					Type:     connWrap.ErrParse,
+				lastErr = &connwrap.Error{
+					Type:     connwrap.ErrParse,
 					Send:     input,
 					Received: raw,
 					Err:      parseErr,
@@ -438,8 +438,8 @@ func (s *Session) readDataPass(opts DataOptions, isVerifyPass bool) (values []fl
 	}
 
 	if len(values) != opts.ResultsExpected {
-		return nil, false, &connWrap.Error{
-			Type: connWrap.ErrParse,
+		return nil, false, &connwrap.Error{
+			Type: connwrap.ErrParse,
 			Err:  fmt.Errorf("wrong number of data: got %d, want %d", len(values), opts.ResultsExpected),
 		}
 	}

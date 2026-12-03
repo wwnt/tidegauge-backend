@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"tide/pkg/project"
+	"tide/internal/lifecycle"
 	"tide/tide_client/controller"
 	"tide/tide_client/global"
 )
@@ -25,7 +25,7 @@ func init() {
 }
 
 func main() {
-	lc := project.NewLifecycle(context.Background())
+	lc := lifecycle.New(context.Background())
 	controller.Init(lc)
 
 	// 这个监听只提供 pprof 调试端点，与采集无关：没配置就不启动（空地址会去绑 :80，

@@ -6,10 +6,9 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/custype"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/internal/custype"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/global"
 	"tide/tide_client/protocol/sdi12"
 	"time"
@@ -58,7 +57,7 @@ func RegisterDevice(name string, d any) {
 }
 
 type BusDevice interface {
-	NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap
+	NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap
 }
 
 type I2CDevice interface {
@@ -154,7 +153,7 @@ func AddCronJob(cron string, items map[string]string, provideItems map[string]in
 		}
 		DataReceive <- sendData
 	}
-	pkg.Must2(global.CronJob.AddFunc(cron, jobWrap))
+	common.Must2(global.CronJob.AddFunc(cron, jobWrap))
 }
 
 func AddCronJobWithOneItem(cron string, itemName string, job func() *float64) {
@@ -177,7 +176,7 @@ func AddCronJobWithOneItem(cron string, itemName string, job func() *float64) {
 
 		DataReceive <- []itemData{{At: nowMs(), Typ: common.MsgData, ItemName: itemName, Value: val}}
 	}
-	pkg.Must2(global.CronJob.AddFunc(cron, jobWrap))
+	common.Must2(global.CronJob.AddFunc(cron, jobWrap))
 }
 
 func verifyItems(items map[string]string, provideItems map[string]int) {

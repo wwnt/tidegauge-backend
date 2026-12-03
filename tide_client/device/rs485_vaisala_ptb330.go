@@ -5,9 +5,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/textline"
 )
 
@@ -19,14 +18,14 @@ type ptb330 struct{}
 
 var ptb330Items = map[string]int{"air_pressure": 0}
 
-func (ptb330) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (ptb330) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		Addr       string            `json:"addr"`
 		DeviceName string            `json:"device_name"`
 		Cron       string            `json:"cron"`
 		Items      map[string]string `json:"items"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	session := textline.NewSession(bus)
 
 	var (

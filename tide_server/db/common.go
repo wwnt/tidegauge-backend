@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/global"
 
 	"github.com/google/uuid"

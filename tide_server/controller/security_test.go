@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"tide/common"
-	"tide/pkg/pubsub"
+	"tide/internal/common"
+	"tide/internal/pubsub"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 	"tide/tide_server/test"

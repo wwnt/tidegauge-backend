@@ -1,9 +1,9 @@
-package connWrap
+package connwrap
 
 import (
 	"errors"
 	"fmt"
-	"tide/pkg"
+	"tide/internal/common"
 )
 
 var ErrTimeout = errors.New("timeout")
@@ -31,10 +31,10 @@ func (e *Error) Error() string {
 		ret = e.Err.Error()
 	}
 	if e.Send != nil {
-		ret += fmt.Sprintf(", Send: %s", pkg.Printable(e.Send))
+		ret += fmt.Sprintf(", Send: %s", common.Printable(e.Send))
 	}
 	if e.Received != nil {
-		ret += fmt.Sprintf(", Rcvd: %s", pkg.Printable(e.Received))
+		ret += fmt.Sprintf(", Rcvd: %s", common.Printable(e.Received))
 	}
 	return ret
 }

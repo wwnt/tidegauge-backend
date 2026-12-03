@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 	"tide/tide_server/test"

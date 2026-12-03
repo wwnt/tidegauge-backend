@@ -3,9 +3,8 @@ package device
 import (
 	"encoding/json"
 	"log/slog"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/sdi12"
 	"time"
 )
@@ -55,7 +54,7 @@ var (
 
 var PLSCItems = map[string]int{"water_level": 0, "water_temperature": 1, "water_conductivity": 2, "water_salinity": 3, "water_total_dissolved_solids": 4}
 
-func (d *plsC) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (d *plsC) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	return d.NewSDI12Device(sdi12.NewSession(bus, sdi12.ModeNative), rawConf)
 }
 
@@ -115,7 +114,7 @@ func (d *plsC) NewSDI12Device(session *sdi12.Session, rawConf json.RawMessage) m
 		Cron          string            `json:"cron"`
 		Items         map[string]string `json:"items"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	var job = func() map[string]*float64 {
 		return d.readOnce(session, conf.Addr, conf.ExtraWakeTime, 5*time.Second)

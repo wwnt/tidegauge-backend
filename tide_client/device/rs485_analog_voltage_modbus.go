@@ -6,9 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/modbusrtu"
 )
 
@@ -18,14 +17,14 @@ func init() {
 
 type analogVoltageModbus struct{}
 
-func (analogVoltageModbus) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (analogVoltageModbus) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	var conf struct {
 		DeviceName string `json:"device_name"`
 		Addr       byte   `json:"addr"`
 		Cron       string `json:"cron"`
 		ItemName   string `json:"item_name"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	session := modbusrtu.NewSession(bus, conf.Addr)
 	job := func() *float64 {

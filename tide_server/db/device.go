@@ -3,7 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
-	"tide/pkg/custype"
+	"tide/internal/custype"
 	"time"
 
 	"github.com/google/uuid"

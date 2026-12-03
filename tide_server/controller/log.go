@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"tide/pkg/custype"
+	"tide/internal/custype"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 

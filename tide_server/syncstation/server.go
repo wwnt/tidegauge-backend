@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 	"tide/tide_server/db"
 

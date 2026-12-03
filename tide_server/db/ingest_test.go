@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 
 	"github.com/google/uuid"
 )

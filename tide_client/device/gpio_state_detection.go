@@ -11,16 +11,15 @@ import (
 	"os"
 	"strings"
 	"syscall"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"time"
 
 	"github.com/warthog618/go-gpiocdev"
 )
 
 type GPIODevice interface {
-	NewGPIODevice(lc *project.Lifecycle, chip *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap
+	NewGPIODevice(lc *lifecycle.Lifecycle, chip *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap
 }
 
 func MustGPIODevice(name string) GPIODevice {
@@ -66,9 +65,9 @@ func init() {
 
 type gpioStateDetection struct{}
 
-func (gpioStateDetection) NewGPIODevice(lc *project.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
+func (gpioStateDetection) NewGPIODevice(lc *lifecycle.Lifecycle, gpio *gpiocdev.Chip, rawConf json.RawMessage) common.StringMapMap {
 	var conf gpioStateConfig
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	if conf.ItemType == "" {
 		conf.ItemType = "gpio_state"
 	}

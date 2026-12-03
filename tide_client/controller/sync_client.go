@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 	"tide/tide_client/db"
 	"tide/tide_client/device"

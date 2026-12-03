@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"time"
 
-	"tide/common"
-	"tide/pkg/custype"
+	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/tide_server/db"
 
 	"github.com/google/uuid"

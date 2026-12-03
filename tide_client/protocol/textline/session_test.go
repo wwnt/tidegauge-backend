@@ -4,7 +4,7 @@ import (
 	"io"
 	"testing"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type stubConnCommon struct {
@@ -51,10 +51,10 @@ func (s *stubConnCommon) ResetInputBuffer() error {
 func TestCustomCommandTreatsTimeoutAfterDataAsSuccess(t *testing.T) {
 	t.Parallel()
 
-	session := NewSession(connWrap.NewBusWithQuietTime(&stubConnCommon{
+	session := NewSession(connwrap.NewBusWithQuietTime(&stubConnCommon{
 		readResults: []stubReadResult{
 			{data: []byte("STATUS")},
-			{err: connWrap.ErrTimeout},
+			{err: connwrap.ErrTimeout},
 		},
 	}, 0))
 	session.customCommandWait = 0

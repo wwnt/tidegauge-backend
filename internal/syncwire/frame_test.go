@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"tide/common"
+	"tide/internal/common"
 
 	"github.com/stretchr/testify/require"
 )

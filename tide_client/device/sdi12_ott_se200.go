@@ -3,9 +3,8 @@ package device
 import (
 	"encoding/json"
 	"log/slog"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	"tide/tide_client/protocol/sdi12"
 	"time"
 )
@@ -27,7 +26,7 @@ var (
 	_ SDI12Device = (*se200)(nil)
 )
 
-func (d *se200) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (d *se200) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	return d.NewSDI12Device(sdi12.NewSession(bus, sdi12.ModeNative), rawConf)
 }
 
@@ -77,7 +76,7 @@ func (d *se200) NewSDI12Device(session *sdi12.Session, rawConf json.RawMessage) 
 		ItemName      string  `json:"item_name"`
 		Correction    float64 `json:"correction"`
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	var job = func() *float64 {
 		return d.readOnce(session, conf.Addr, conf.ExtraWakeTime, conf.Correction, time.Second)

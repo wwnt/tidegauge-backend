@@ -8,7 +8,7 @@ import (
 
 	"github.com/wwnt/modbus"
 
-	"tide/tide_client/connWrap"
+	"tide/tide_client/connwrap"
 )
 
 type fakeSerialConn struct {
@@ -52,7 +52,7 @@ func TestSessionReadInputRegisters(t *testing.T) {
 	t.Parallel()
 
 	rawConn := &fakeSerialConn{baudRate: 115200}
-	bus := connWrap.NewBus(rawConn)
+	bus := connwrap.NewBus(rawConn)
 	session := NewSession(bus, 0x11)
 
 	got, err := session.ReadInputRegisters(2, 1)
@@ -75,7 +75,7 @@ func TestSessionWaitsQuietTimeBeforeRequest(t *testing.T) {
 	const quietTime = 50 * time.Millisecond
 
 	rawConn := &fakeSerialConn{baudRate: 115200}
-	bus := connWrap.NewBusWithQuietTime(rawConn, quietTime)
+	bus := connwrap.NewBusWithQuietTime(rawConn, quietTime)
 	session := NewSession(bus, 0x11)
 
 	start := time.Now()

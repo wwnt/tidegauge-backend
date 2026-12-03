@@ -4,9 +4,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
-	"tide/common"
-	"tide/pkg"
-	"tide/tide_client/connWrap"
+	"tide/internal/common"
+	"tide/tide_client/connwrap"
 	protocolarduino "tide/tide_client/protocol/arduino"
 	"tide/tide_client/protocol/sdi12"
 )
@@ -17,7 +16,7 @@ func init() {
 
 type arduino struct{}
 
-func (arduino) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.StringMapMap {
+func (arduino) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessage) common.StringMapMap {
 	arduinoSession := protocolarduino.NewSession(bus)
 	sdi12Session := sdi12.NewSession(bus, sdi12.ModeArduino)
 	var conf struct {
@@ -33,7 +32,7 @@ func (arduino) NewBusDevice(bus *connWrap.Bus, rawConf json.RawMessage) common.S
 			ItemType   string `json:"item_type"`
 		}
 	}
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 	var info = make(map[string]map[string]string)
 	for _, subDevice := range conf.Sdi12 {
 		subInfo := MustSDI12Device(subDevice.Model).NewSDI12Device(sdi12Session, subDevice.Config)

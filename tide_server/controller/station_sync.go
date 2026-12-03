@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"tide/common"
-	"tide/pkg/project"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
 
@@ -20,7 +20,7 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-func startV1StationReceiver(lc *project.Lifecycle) {
+func startV1StationReceiver(lc *lifecycle.Lifecycle) {
 	if global.Config.Tide.Listen == "" {
 		return
 	}

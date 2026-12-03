@@ -7,8 +7,7 @@ readings in SQLite and uploads them to a central `tide_server` (Postgres). Serve
 - `tide_server/`: central API/auth/sync + Postgres schema and `-migrate` legacy migration tool.
 - `tide_client/`: edge collector + device drivers + 4-table SQLite storage (Linux only).
 - `uart-tcp-forward/`: serial device ↔ TCP bridge utility.
-- `internal/syncwire/`, `internal/upstreamauth/`: shared binary columnar wire codec/transport and upstream auth helpers.
-- `common/`, `pkg/`: shared types and utility packages (`custype`, `net/digest`, `project`, `pubsub`).
+- `internal/`: shared packages across modules (`common`, `custype`, `digest`, `gnsssync`, `lifecycle`, `pubsub`, `syncwire`, `upstreamauth`).
 - `arduino/`: SDI-12 bridge firmware and protocol notes.
 - `docs/`: guides and references, indexed in `docs/README.md`. `resources/`: diagrams and screenshots.
 
@@ -23,7 +22,7 @@ Each module has its own `AGENTS.md` with its layout and rules.
 
 ## Commands
 - Build and check: `go build ./... && go vet ./...`; format with `gofmt`.
-- Unit tests: `go test ./...`. Use `-race` for `internal/...`, `pkg/...`, and `tide_client/...`.
+- Unit tests: `go test ./...`. Use `-race` for `internal/...` and `tide_client/...`.
 - Server integration tests need a real Postgres (`tide_server/config.test.json`) and are opt-in:
   `TIDE_RUN_INTEGRATION_TESTS=1 go test ./tide_server/...`. Without the variable those packages report `ok`
   without running anything.

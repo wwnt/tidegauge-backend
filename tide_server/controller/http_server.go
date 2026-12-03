@@ -9,11 +9,11 @@ import (
 	"os"
 	"time"
 
-	"tide/pkg/project"
+	"tide/internal/lifecycle"
 	"tide/tide_server/global"
 )
 
-func startHTTPServer(lc *project.Lifecycle, r http.Handler) {
+func startHTTPServer(lc *lifecycle.Lifecycle, r http.Handler) {
 	ln, err := net.Listen("tcp", global.Config.Listen)
 	if err != nil {
 		slog.Error("Failed to listen for HTTP server", "listen", global.Config.Listen, "error", err)

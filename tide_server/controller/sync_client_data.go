@@ -9,7 +9,7 @@ import (
 	"net"
 	"strings"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/db"
 
 	"github.com/google/uuid"

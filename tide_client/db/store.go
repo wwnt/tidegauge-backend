@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/internal/syncwire"
 )
 

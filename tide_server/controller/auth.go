@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/auth"
 	"tide/tide_server/db"
 

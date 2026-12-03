@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
-	"tide/common"
-	"tide/pkg"
-	"tide/pkg/project"
-	"tide/tide_client/connWrap"
-	"tide/tide_client/connWrap/uart"
+	"tide/internal/common"
+	"tide/internal/lifecycle"
+	"tide/tide_client/connwrap"
+	"tide/tide_client/connwrap/uart"
 	"tide/tide_client/device"
 )
 
@@ -24,9 +23,9 @@ type uartDeviceConfig struct {
 	Config      json.RawMessage `json:"config"`
 }
 
-func newUartConn(_ *project.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
+func newUartConn(_ *lifecycle.Lifecycle, rawConf json.RawMessage) common.StringMapMap {
 	var conf uartDeviceConfig
-	pkg.Must(json.Unmarshal(rawConf, &conf))
+	common.Must(json.Unmarshal(rawConf, &conf))
 
 	connCommon, err := uart.StartUart(conf.Port, conf.ReadTimeout, conf.Mode)
 	if err != nil {
@@ -34,7 +33,7 @@ func newUartConn(_ *project.Lifecycle, rawConf json.RawMessage) common.StringMap
 		os.Exit(1)
 	}
 
-	bus := connWrap.NewBus(connCommon)
+	bus := connwrap.NewBus(connCommon)
 	slog.Info("Connection manager started", "port", conf.Port)
 
 	subInfo := device.MustBusDevice(conf.Model).NewBusDevice(bus, conf.Config)

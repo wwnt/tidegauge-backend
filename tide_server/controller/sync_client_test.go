@@ -8,7 +8,7 @@ import (
 	"net"
 	"testing"
 
-	"tide/common"
+	"tide/internal/common"
 	"tide/tide_server/db"
 
 	"github.com/google/uuid"
