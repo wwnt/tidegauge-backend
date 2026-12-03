@@ -1,8 +1,13 @@
 package device
 
 import (
+	"bytes"
+	"io"
 	"math"
 	"testing"
+
+	"tide/tide_client/connWrap"
+	"tide/tide_client/protocol/sdi12"
 )
 
 // registeredPLSClimits returns the driver instance that was actually registered, so the
@@ -117,5 +122,97 @@ func TestPLSFilterRejectsImplausibleValues(t *testing.T) {
 	val := new(1.5)
 	if got := filterPLSValue("water_level", val, d.minLevel, d.maxLevel); got != val {
 		t.Fatal("filterPLSValue did not return the original pointer for a plausible value")
+	}
+}
+
+type scriptedSDI12Conn struct {
+	responses [][]byte
+	writes    [][]byte
+	pending   []byte
+}
+
+func (c *scriptedSDI12Conn) Write(p []byte) (int, error) {
+	c.writes = append(c.writes, append([]byte(nil), p...))
+	if len(c.responses) > 0 {
+		c.pending = append([]byte(nil), c.responses[0]...)
+		c.responses = c.responses[1:]
+	}
+	return len(p), nil
+}
+
+func (c *scriptedSDI12Conn) Read(p []byte) (int, error) {
+	if len(c.pending) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}
+
+func (c *scriptedSDI12Conn) ResetInputBuffer() error {
+	c.pending = nil
+	return nil
+}
+
+func frameWithCRC(body string) []byte {
+	crc := sdi12.EncodeCRC(sdi12.ComputeCRC([]byte(body)))
+	out := make([]byte, 0, len(body)+5)
+	out = append(out, body...)
+	out = append(out, crc[:]...)
+	out = append(out, '\r', '\n')
+	return out
+}
+
+func TestPLSCReadOnceUsesCRCAndRetriesCorruptedFrame(t *testing.T) {
+	t.Parallel()
+
+	d := registeredPLSClimits(t)
+
+	d0Good := frameWithCRC("1+1.234+20.50+52.10")
+	d0Bad := append([]byte(nil), d0Good...)
+	d0Bad[5] = '9' // corrupted digit must fail CRC and trigger a retry
+	d1Good := frameWithCRC("1+34.50+33.344")
+
+	conn := &scriptedSDI12Conn{
+		responses: [][]byte{
+			[]byte("100505\r\n"), // 1CC! ack
+			d0Bad,                // 1D0! attempt 1: CRC mismatch
+			d0Good,               // 1D0! attempt 2: valid
+			d1Good,               // 1D1! attempt 1: valid
+		},
+	}
+	session := sdi12.NewSession(connWrap.NewBusWithQuietTime(conn, 0), sdi12.ModeArduino)
+
+	got := d.readOnce(session, "1", 4, 0)
+	if got == nil {
+		t.Fatal("PLS-C readOnce returned nil, want recovered readings")
+	}
+
+	want := map[string]float64{
+		"water_level":                  1.234,
+		"water_temperature":            20.50,
+		"water_conductivity":           52.10,
+		"water_salinity":               34.50,
+		"water_total_dissolved_solids": 33.344,
+	}
+	for k, w := range want {
+		if got[k] == nil || *got[k] != w {
+			t.Fatalf("got[%s] = %v, want %v", k, got[k], w)
+		}
+	}
+
+	wantWrites := [][]byte{
+		{'1', 'C', 'C', '!', 4, 0xFF},
+		{'1', 'D', '0', '!', 4, 0xFF},
+		{'1', 'D', '0', '!', 4, 0xFF},
+		{'1', 'D', '1', '!', 4, 0xFF},
+	}
+	if len(conn.writes) != len(wantWrites) {
+		t.Fatalf("writes = %d, want %d", len(conn.writes), len(wantWrites))
+	}
+	for i, w := range wantWrites {
+		if !bytes.Equal(conn.writes[i], w) {
+			t.Fatalf("writes[%d] = %v, want %v", i, conn.writes[i], w)
+		}
 	}
 }

@@ -77,6 +77,36 @@ func filterPLSValue(itemName string, val *float64, min float64, max float64) *fl
 	return val
 }
 
+func (d *plsC) readOnce(session *sdi12.Session, addr string, extraWakeTime byte, wait time.Duration) map[string]*float64 {
+	values, err := session.Measure(
+		sdi12.MeasureOptions{
+			Addr:          addr,
+			ExtraWakeTime: extraWakeTime,
+			UseCRC:        true,
+			ExpectedAck:   addr + "00505",
+			Wait:          wait,
+		},
+		sdi12.DataOptions{
+			Addr:            addr,
+			ExtraWakeTime:   extraWakeTime,
+			ResultsExpected: 5,
+			UseCRC:          true,
+		},
+	)
+	if err != nil {
+		slog.Error("Failed to read SDI-12 device", "device", "PLS-C", "addr", addr, "error", err)
+		return nil
+	}
+
+	return map[string]*float64{
+		"water_level":                  filterPLSValue("water_level", values[0], d.minLevel, d.maxLevel),
+		"water_temperature":            filterPLSValue("water_temperature", values[1], d.minTemp, d.maxTemp),
+		"water_conductivity":           filterPLSValue("water_conductivity", values[2], d.minCond, d.maxCond),
+		"water_salinity":               filterPLSValue("water_salinity", values[3], d.minSal, d.maxSal),
+		"water_total_dissolved_solids": filterPLSValue("water_total_dissolved_solids", values[4], d.minTDS, d.maxTDS),
+	}
+}
+
 func (d *plsC) NewSDI12Device(session *sdi12.Session, rawConf json.RawMessage) map[string]map[string]string {
 	var conf struct {
 		Addr          string            `json:"addr"`
@@ -87,27 +117,8 @@ func (d *plsC) NewSDI12Device(session *sdi12.Session, rawConf json.RawMessage) m
 	}
 	pkg.Must(json.Unmarshal(rawConf, &conf))
 
-	var (
-		tmpData = make(map[string]*float64)
-		output  = conf.Addr + "00505\r\n"
-	)
 	var job = func() map[string]*float64 {
-		if err := session.ConcurrentMeasurement(conf.Addr, conf.ExtraWakeTime, output, 5*time.Second); err != nil {
-			slog.Error("Failed to perform SDI-12 concurrent measurement", "device", "PLS-C", "addr", conf.Addr, "error", err)
-			return nil
-		}
-		values, err := session.GetData(conf.Addr, conf.ExtraWakeTime, 5)
-		if err != nil {
-			slog.Error("Failed to get SDI-12 data", "device", "PLS-C", "addr", conf.Addr, "error", err)
-			return nil
-		}
-
-		tmpData["water_level"] = filterPLSValue("water_level", values[0], d.minLevel, d.maxLevel)
-		tmpData["water_temperature"] = filterPLSValue("water_temperature", values[1], d.minTemp, d.maxTemp)
-		tmpData["water_conductivity"] = filterPLSValue("water_conductivity", values[2], d.minCond, d.maxCond)
-		tmpData["water_salinity"] = filterPLSValue("water_salinity", values[3], d.minSal, d.maxSal)
-		tmpData["water_total_dissolved_solids"] = filterPLSValue("water_total_dissolved_solids", values[4], d.minTDS, d.maxTDS)
-		return tmpData
+		return d.readOnce(session, conf.Addr, conf.ExtraWakeTime, 5*time.Second)
 	}
 	AddCronJob(conf.Cron, conf.Items, PLSCItems, job)
 	return common.StringMapMap{conf.DeviceName: conf.Items}

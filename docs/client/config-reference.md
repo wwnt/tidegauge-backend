@@ -244,6 +244,14 @@ A few notes:
 4. cron: The cron expression used to read the data.
    [Check the cron documentation](https://pkg.go.dev/github.com/robfig/cron/v3),
    and Seconds field is optional.[Check the code where is setting `cron.SecondOptional`](../../tide_client/global/config.go)
+   When multiple SDI-12 sensors share one Arduino/serial bus, stagger their cron schedules (for example `0 */2 * * * *` and `30 */2 * * * *`) rather than firing at the same second.
+
+### SDI-12 reliability & verification
+
+`tide_client` serializes each sensor's full SDI-12 measurement cycle (command, wait, and `aD0!`/`aD1!` reads) under one bus lock, strips leading idle-line noise bytes, enforces strict SDI-12 numeric syntax, and retries corrupted frames automatically:
+
+- **OTT PLS-C** (SDI-12 v1.3): uses `aCC!` with 3-character CRC-16 verification on `aD0!`/`aD1!` and retries failed frames up to 3 times.
+- **OTT SE 200** (SDI-12 v1.2): uses `aC!` (no hardware CRC) and verifies `aD0!` by reading the buffered value twice, using a 3rd read as a 2-of-3 tie-breaker if a silent bit-flip is detected.
 
 ### OTT PLS-C plausibility windows
 
