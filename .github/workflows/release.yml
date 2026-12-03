@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v2.1.0; leave empty to build artifacts only)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build & Vet
+        run: |
+          go build ./...
+          go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./tide_client/...
+
+      - name: Unit Tests
+        run: |
+          go test -race -count=1 ./internal/... ./pkg/... ./tide_client/...
+          go test -count=1 ./...
+
+  build-pure-go:
+    name: Build Pure-Go Binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile tide_server and uart-tcp-forward
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tide_server-linux-amd64 ./tide_server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/uart-tcp-forward-linux-amd64 ./uart-tcp-forward
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/uart-tcp-forward-linux-arm64 ./uart-tcp-forward
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pure-go-binaries
+          path: dist/*
+          if-no-files-found: error
+
+  build-tide-client:
+    name: Build tide_client (linux/arm64, GLIBC <= 2.31)
+    needs: verify
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bullseye
+    steps:
+      - name: Install cross-toolchain (Debian 11 / GLIBC 2.31)
+        run: |
+          set -euo pipefail
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian-security bullseye-security main
+          EOF
+          rm -f /etc/apt/sources.list.d/*
+          apt-get -o Acquire::Check-Valid-Until=false update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            binutils \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile tide_client (linux/arm64)
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          mkdir -p dist
+          CGO_ENABLED=1 GOOS=linux GOARCH=arm64 CC=aarch64-linux-gnu-gcc \
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -o dist/tide_client-linux-arm64 ./tide_client
+          ls -lh dist/tide_client-linux-arm64
+
+      - name: Verify AArch64 ELF and GLIBC <= 2.31 compatibility
+        run: |
+          set -euo pipefail
+          readelf -h dist/tide_client-linux-arm64 | grep -q "AArch64"
+          max_glibc="$( (readelf -V dist/tide_client-linux-arm64 | grep -oE 'GLIBC_[0-9.]+' || true) | sed 's/GLIBC_//' | sort -Vu | tail -n1 )"
+          echo "Max required GLIBC: ${max_glibc:-none}"
+          if [ -n "$max_glibc" ] && [ "$(printf '%s\n2.31\n' "$max_glibc" | sort -V | tail -n1)" != "2.31" ]; then
+            echo "ERROR: tide_client requires GLIBC_$max_glibc (> 2.31)" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tide-client-linux-arm64
+          path: dist/tide_client-linux-arm64
+          if-no-files-found: error
+
+  release:
+    name: Package & Publish Release
+    needs:
+      - build-pure-go
+      - build-tide-client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          chmod +x tide_server-linux-amd64 tide_client-linux-arm64 uart-tcp-forward-linux-amd64 uart-tcp-forward-linux-arm64
+          sha256sum tide_server-linux-amd64 tide_client-linux-arm64 uart-tcp-forward-linux-amd64 uart-tcp-forward-linux-arm64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
