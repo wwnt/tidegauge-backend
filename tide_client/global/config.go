@@ -18,6 +18,20 @@ type Ftp struct {
 	HoldDays int `json:"hold_days"`
 }
 
+type GnssReceiver struct {
+	URL               string `json:"url"`
+	Username          string `json:"username"`
+	Password          string `json:"password"`
+	Session           string `json:"session"`
+	RinexVersion      string `json:"rinex_version"`
+	UploadRinex       *bool  `json:"upload_rinex"`
+	UploadURL         string `json:"upload_url"`
+	StationIdentifier string `json:"station_identifier"`
+	UploadToken       string `json:"upload_token"`
+	PollIntervalSec   int    `json:"poll_interval_sec"`
+	LookbackDays      int    `json:"lookback_days"`
+}
+
 var Config struct {
 	LogLevel   string              `json:"log_level"`
 	Listen     string              `json:"listen"`
@@ -30,7 +44,8 @@ var Config struct {
 		HoldDays int    `json:"hold_days"` // 保留天数；换算方式同 Ftp.HoldDays
 	} `json:"db"`
 	Gnss struct {
-		Ftp Ftp `json:"ftp"`
+		Ftp      Ftp          `json:"ftp"`
+		Receiver GnssReceiver `json:"receiver"`
 	} `json:"gnss"`
 	Cameras struct {
 		Ftp  Ftp `json:"ftp"`

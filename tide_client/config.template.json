@@ -23,8 +23,21 @@
 	},
 	"gnss": {
 		"ftp": {
-			"path": "/home/pi/tide_gnss",
-			"hold_days": 3
+			"path": "",
+			"hold_days": 0
+		},
+		"receiver": {
+			"url": "",
+			"username": "admin",
+			"password": "",
+			"session": "t04",
+			"rinex_version": "3.04",
+			"upload_rinex": true,
+			"upload_url": "",
+			"station_identifier": "",
+			"upload_token": "",
+			"poll_interval_sec": 300,
+			"lookback_days": 30
 		}
 	},
 	"cameras": {

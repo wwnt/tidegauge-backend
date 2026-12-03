@@ -17,6 +17,9 @@ Related Docs: [tide_client guide](../../tide_client/README.md), [Reverse SSH tun
   * [db](#db)
     * [db.dsn](#dbdsn)
     * [db.hold_days](#dbhold_days)
+  * [gnss](#gnss)
+    * [gnss.ftp](#gnssftp)
+    * [gnss.receiver](#gnssreceiver)
   * [cameras](#cameras)
     * [cameras.ftp](#camerasftp)
       * [cameras.ftp.path](#camerasftppath)
@@ -116,6 +119,35 @@ necessarily shrink the database file.
 The client does not change the database's `auto_vacuum` setting or execute `VACUUM`
 or `incremental_vacuum`. Existing databases retain their configured mode. If file
 compaction is needed, run the appropriate SQLite commands manually during maintenance.
+
+## gnss
+
+GNSS file collection configuration.
+
+### gnss.ftp
+
+Legacy/deprecated configuration for cleaning up a local Raspberry Pi FTP directory populated by
+the receiver's built-in FTP Push. Leave `path` empty and `hold_days` set to `0` when using
+`gnss.receiver` HTTP pull or direct SFTP push.
+
+### gnss.receiver
+
+Pulls finalized hourly `.T04` files (and optional on-the-fly RINEX `.zip` archives) from a local
+Trimble Alloy receiver over HTTP and uploads missing or mismatched files directly to `tide_server`
+over HTTPS without writing to the Raspberry Pi's local disk. Disabled when `url` is empty.
+
+- `url`: Receiver HTTP base URL reachable from the Raspberry Pi (e.g. `http://192.168.1.106`).
+- `username` / `password`: Receiver HTTP Basic Auth credentials.
+- `session`: Receiver data logging session directory under `/Internal/` (e.g. `t04`, `wwnt`, `navitech`).
+- `upload_rinex`: Whether to also request and upload `Zipped-RNX-MIX` archives (default `true`).
+- `rinex_version`: RINEX version passed to the receiver converter (default `"3.04"`).
+- `upload_url`: Optional `tide_server` base URL for GNSS uploads; defaults to top-level `server`.
+  Useful for relayed stations that upload GNSS files directly to the central server.
+- `station_identifier`: Optional `X-Station-Identifier` for GNSS uploads; defaults to top-level `identifier`.
+- `upload_token`: Optional Bearer token for GNSS uploads; defaults to top-level `token`.
+- `poll_interval_sec`: Polling interval in seconds for checking today and yesterday UTC (default `300`).
+- `lookback_days`: UTC lookback window in days used on startup, once every 24h, and after transient failures
+  to reconcile against the server manifest (default `30`, max `366`).
 
 ## cameras
 

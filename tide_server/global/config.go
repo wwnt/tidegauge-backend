@@ -14,6 +14,11 @@ import (
 	"github.com/lmittmann/tint"
 )
 
+type GnssStationConfig struct {
+	Dir   string `json:"dir"`
+	Token string `json:"token"`
+}
+
 var Config struct {
 	Debug  bool
 	Listen string `json:"listen"`
@@ -23,6 +28,11 @@ var Config struct {
 			Storage             string `json:"storage"`
 			LatestSnapshotCount int    `json:"latest_snapshot_count"`
 		} `json:"camera"`
+		Gnss struct {
+			Storage   string                       `json:"storage"`
+			MaxFileMB int                          `json:"max_file_mb"`
+			Stations  map[string]GnssStationConfig `json:"stations"`
+		} `json:"gnss"`
 		DataDelaySec time.Duration `json:"data_delay_sec"`
 	} `json:"tide"`
 	Smtp     smtpConfigStruct `json:"smtp"`

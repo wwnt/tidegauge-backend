@@ -72,3 +72,14 @@ Client (tide_client)                 Server (tide_server)
    - 所有写入（站点推送、下游拉取、v1 兼容接入）均经 `db.Ingest` 在事务开头获取 `pg_advisory_xact_lock`，确保 `seq` 分配顺序与提交顺序一致，并发下中继游标零漏行。
    - 多台下游各自保存自己的 `data_cursor` / `status_cursor`，互不干扰；两台上游或互为上游时靠自然主键幂等去重与 `stations.upstream=false` 本地站保护防环。
 4. **平滑过渡**：升级期间若下游连接尚未升级的旧上游，`GET /relay/config` 返回 `404` 时会自动回退到旧 v1 `/sync`；服务端亦暂时保留旧 v1 站点接入（`tide.listen`）与 `POST /sync`，并将数据统一写入新表。
+
+---
+
+## 五、GNSS HTTP 文件同步（`GET /sync/gnss/manifest` + `PUT /sync/gnss/file`）
+
+用于替代接收机直连公网 SFTP Push，独立于 `POST /sync/station` 的 `yamux` 长连接（避免大文件补传抢占实时传感器带宽）。共享常量与校验逻辑位于 `internal/gnsssync/`：
+
+- **认证与目录映射**：由 `tide_server` 的 `tide.gnss` 配置启用（`storage` 非空即开启）。调用方携带 `X-Station-Identifier` 与 `Authorization: Bearer <token>`；`tide.gnss.stations.<id>` 指定落盘子目录 `dir` 及可选独立 `token`（`token` 留空时回退到 Postgres 本地站点的 `sync_token`；两端均为空时默认拒绝 `401`）。
+- **对账清单（`GET /sync/gnss/manifest?from=YYYY-MM-DD&to=YYYY-MM-DD`）**：服务端扫描 `<storage>/<dir>/RefData.<YY>/Month.<Mon>/Day.<DD>/` 下已落盘的正式文件（忽略隐藏 `.*.tmp`），返回 `{"files": {"YYYY-MM-DD/<name>": <size>}}`。客户端以服务端真实文件为唯一真相源，重启、断电或换卡后直接对账补齐，且自动覆盖修复旧 SFTP 遗留的截断文件。
+- **原子上传（`PUT /sync/gnss/file?date=YYYY-MM-DD&name=<filename>`）**：要求提供精确 `Content-Length`（受 `tide.gnss.max_file_mb` 限制，默认 `32 MiB`，独立于全局 1 MiB 请求体中间件；若经反向代理如 Nginx，需同步将 `client_max_body_size` 调至不小于该值）和 `X-Content-SHA256`。服务端流式写入同目录隐藏临时文件（`0644`），校验字节数、SHA-256 及 `.zip` 完整性/CRC32 后执行 `fsync` + `rename` + 目录 `fsync`，启动与每小时自动清理超时孤儿 `.tmp`。
+- **客户端侧（`tide_client/gnss`）**：单并发串行从 Trimble 接收机 `/xml/dynamic/fileManager.xml?listDirectory=...` 与 `/download/...` 拉入内存校验（校验 `.T04` 字节数匹配 XML `<size>` 防 `TRMB/1.2` 静默截断，忽略未封口 `.T0C`，检测 `<fScanInProg>1</fScanInProg>` 自动退避）后直推服务端，树莓派本地 0 写盘。

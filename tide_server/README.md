@@ -120,6 +120,7 @@ services:
 Station sync and server-to-server relay both share the `listen` HTTP port:
 
 - `POST /sync/station`: station sync HTTP Upgrade + `yamux` carrying compact binary columnar batches and reverse camera snapshot streams (`tide_server/syncstation/`). Supports optional per-station `stations.sync_token` bearer verification via `X-Station-Identifier` + `Authorization: Bearer <token>`.
+- `GET /sync/gnss/manifest` & `PUT /sync/gnss/file`: stateless HTTP manifest reconciliation and verified atomic GNSS file upload (`tide_server/gnsssync/`), enabled when `tide.gnss.storage` is configured. Uses `X-Station-Identifier` + `Authorization: Bearer <token>` (station-specific `tide.gnss.stations.<id>.token` or fallback to local `stations.sync_token`).
 - `GET /relay/config` & `GET /relay/feed`: stateless HTTP config snapshot + cursor-based long-poll relay endpoints (`tide_server/relay/`). Downstream authenticates via `POST /login` and passes `Authorization: Bearer <access_token>`.
 - `tide.listen` & `POST /sync`: temporary legacy v1 ingress kept during rollout; both write into the unified `db.Ingest` pipeline.
 

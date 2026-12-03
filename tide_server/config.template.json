@@ -6,6 +6,24 @@
             "storage": "E:/tide/cameras/",
             "latest_snapshot_count": 9
         },
+        "gnss": {
+            "storage": "",
+            "max_file_mb": 32,
+            "stations": {
+                "lagos1": {
+                    "dir": "Lagos",
+                    "token": ""
+                },
+                "tahiti1": {
+                    "dir": "Raivavae",
+                    "token": ""
+                },
+                "santamaria": {
+                    "dir": "SantaMaria",
+                    "token": "replace-with-random-token"
+                }
+            }
+        },
         "data_delay_sec": 0
     },
     "smtp": {

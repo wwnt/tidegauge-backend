@@ -8,6 +8,7 @@ import (
 	"net/http/pprof"
 	"slices"
 
+	"tide/internal/gnsssync"
 	"tide/internal/syncwire"
 	"tide/tide_server/auth"
 
@@ -58,6 +59,8 @@ func setupRouter() http.Handler {
 
 	// Station & Relay sync routes.
 	handle(http.MethodPost, syncwire.StationPath, stationServer.ServeHTTP)
+	handle(http.MethodGet, gnsssync.ManifestPath, gnssServer.ManifestHandler)
+	handle(http.MethodPut, gnsssync.UploadPath, gnssServer.UploadHandler)
 	handle(http.MethodGet, syncwire.RelayConfigPath, relayServer.ConfigHandler, authMW...)
 	handle(http.MethodGet, syncwire.RelayFeedPath, relayServer.FeedHandler, authMW...)
 	handle(http.MethodPost, syncPath, Sync, validateMiddleware) // Temporary legacy v1 relay compat.
@@ -111,8 +114,9 @@ const maxRequestBodyBytes = 1 << 20
 
 func limitRequestBodyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 协议升级请求（/sync、/sync/station、WebSocket）不带请求体，连接会被 Hijack，不要包装。
-		if r.Body != nil && r.Header.Get("Upgrade") == "" {
+		// 协议升级请求（/sync、/sync/station、WebSocket）不带请求体，连接会被 Hijack，不要包装；
+		// GNSS 原始文件上传有独立的 max_file_mb 限流，不套用全局 1 MiB 上限。
+		if r.Body != nil && r.Header.Get("Upgrade") == "" && r.URL.Path != gnsssync.UploadPath {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		}
 		next.ServeHTTP(w, r)

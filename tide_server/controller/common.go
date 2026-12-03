@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"tide/tide_server/auth/usermanager"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
+	"tide/tide_server/gnsssync"
 	"tide/tide_server/relay"
 	"tide/tide_server/syncstation"
 
@@ -35,6 +38,7 @@ var (
 	feedNotifier  *relay.FeedNotifier
 	stationServer *syncstation.Server
 	relayServer   *relay.Server
+	gnssServer    = &gnsssync.Server{}
 )
 
 const (
@@ -112,6 +116,35 @@ func Init() {
 		Notifier:     feedNotifier,
 		DataDelaySec: func() time.Duration { return global.Config.Tide.DataDelaySec * time.Second },
 		Logger:       slog.Default(),
+	}
+
+	gnssStations := make(map[string]gnsssync.StationPolicy, len(global.Config.Tide.Gnss.Stations))
+	for id, cfg := range global.Config.Tide.Gnss.Stations {
+		gnssStations[id] = gnsssync.StationPolicy{
+			Dir:   cfg.Dir,
+			Token: cfg.Token,
+		}
+	}
+	gnssServer = &gnsssync.Server{
+		StorageRoot:  global.Config.Tide.Gnss.Storage,
+		MaxFileBytes: int64(global.Config.Tide.Gnss.MaxFileMB) << 20,
+		Stations:     gnssStations,
+		LookupLocalToken: func(identifier string) (string, bool, error) {
+			_, tok, err := db.GetLocalStationAuthByIdentifier(identifier)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return "", false, nil
+				}
+				return "", false, err
+			}
+			return tok, true, nil
+		},
+		Logger: slog.Default(),
+	}
+	if gnssServer.Enabled() {
+		gnssCtx, gnssCancel := context.WithCancel(context.Background())
+		project.RegisterReleaseFunc(gnssCancel)
+		go gnssServer.StartCleanupLoop(gnssCtx)
 	}
 
 	upstreams, err := db.GetUpstreams()

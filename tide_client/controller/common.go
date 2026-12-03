@@ -67,6 +67,7 @@ func Init() {
 	sort.Strings(stationInfo.Cameras)
 
 	go runSyncLoop(notify)
+	startGnssSync()
 }
 
 func addDevices() []string {
