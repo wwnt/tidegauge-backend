@@ -251,31 +251,6 @@ func UpdateAndSaveStatusLog(stationId uuid.UUID, _ int64, itemName string, statu
 	return SaveItemStatusLog(stationId, 0, itemName, status, changedAt)
 }
 
-type pagedItemStatusLogStruct struct {
-	Total int                                `json:"total"`
-	Data  []common.StationIdItemStatusStruct `json:"data"`
-}
-
-// PagedItemStatusLogs serves the compatibility GET /itemStatusLogs endpoint from status_events.
-func PagedItemStatusLogs(pageNum, pageSize uint) (any, error) {
-	var ds pagedItemStatusLogStruct
-	err := TideDB.QueryRow(`select count(*) from status_events where item_name != ''`).Scan(&ds.Total)
-	if err != nil {
-		return nil, err
-	}
-	ds.Data, err = queryAll(TideDB, func(rows *sql.Rows, d *common.StationIdItemStatusStruct) error {
-		return rows.Scan(&d.StationId, &d.ItemName, &d.Status, &d.ChangedAt)
-	}, `select station_id, item_name, status, changed_at
-		  from status_events
-		 where item_name != ''
-		 order by changed_at desc, seq desc
-		 limit $1 offset $2`, pageSize, (pageNum-1)*pageSize)
-	if err != nil {
-		return nil, err
-	}
-	return ds, nil
-}
-
 func GetItemStatusLogs(stationId uuid.UUID, after int64) ([]common.RowIdItemStatusStruct, error) {
 	return queryAll(TideDB, func(rows *sql.Rows, h *common.RowIdItemStatusStruct) error {
 		return rows.Scan(&h.RowId, &h.ItemName, &h.Status, &h.ChangedAt)

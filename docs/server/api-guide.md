@@ -37,15 +37,14 @@ Authorization: Bearer <access_token>
 
 - `401 Unauthorized` (`unauthorized` / `invalid_credentials`): missing, malformed, invalid, or expired token (or invalid credentials on `POST /auth/login`). Clients should prompt for re-authentication.
 - `403 Forbidden` (`forbidden` / `account_disabled` / `upstream_station_readonly`): valid authenticated token, but the account is disabled or lacks permission for the requested admin route, station, item (`/data/history`, `/status/intervals`), or camera (`/stations/{station_id}/cameras/{name}/live-snapshot`, `/stations/{station_id}/cameras/{name}/snapshots`). Clients should keep the session active and display a permission error.
-- When running in built-in JWT mode (`keycloak.base_path` empty), configure `jwt.secret` (at least 32 random characters recommended for HS256) and `jwt.expire` (seconds, default `21600`) in `config.json` so active sessions survive `tide_server` restarts. If `jwt.secret` is omitted, the server falls back to an ephemeral random key on startup.
+- Configure `jwt.secret` (at least 32 random characters recommended for HS256) and `jwt.expire` (seconds, default `21600`) in `config.json` so active sessions survive `tide_server` restarts. If `jwt.secret` is omitted, the server falls back to an ephemeral random key on startup.
 
 ---
 
 ## Endpoints
 
 ### 1. Auth
-- `POST /auth/login` (public): JSON `{"username", "password"}` → `200` `{"access_token", "token_type", "expires_in", "refresh_token?", "refresh_expires_in?"}`.
-- `POST /auth/logout` (auth): optional JSON `{"refresh_token"}` → `204 No Content`.
+- `POST /auth/login` (public): JSON `{"username", "password"}` → `200` `{"access_token", "token_type", "expires_in"}`.
 - `POST /auth/register` (public): JSON `{"username", "email", "password"}` → `201` created disabled user (`409` `username_exists` on duplicate).
 - `GET /auth/me` (auth): returns the current user (`username`, `email`, `role`, `live_camera`).
 - `PUT /auth/me` (auth): JSON `{"email", "password?"}` → `200` updated user.
@@ -56,7 +55,6 @@ Authorization: Bearer <access_token>
 - `PUT /stations/{station_id}` (admin): JSON `{"identifier?", "name", "location", "partner"}` → `200` updated station (`404` if not found).
 - `DELETE /stations/{station_id}` (admin): soft-deletes a local station → `204 No Content`.
 - `GET /devices` (auth): optional `station_id` query param → `200` device list.
-- `PUT /stations/{station_id}/devices/{name}` (admin): JSON `{"specs", "last_maintenance"}` → `200` updated local device (`403` `upstream_station_readonly` for upstream stations).
 - `GET /device-records` (auth): returns device maintenance records.
 - `POST /device-records` (admin): JSON `{"station_id", "device_name", "record"}` → `201` created record with `id`, `created_at`, `updated_at`, `version`.
 - `PUT /device-records/{id}` (admin): JSON `{"record"}` → `200` updated record.

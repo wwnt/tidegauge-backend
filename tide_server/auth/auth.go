@@ -30,11 +30,9 @@ type (
 		UserAuthority
 	}
 	TokenResponse struct {
-		AccessToken      string `json:"access_token"`
-		TokenType        string `json:"token_type"`
-		ExpiresIn        int    `json:"expires_in"`
-		RefreshToken     string `json:"refresh_token,omitempty"`
-		RefreshExpiresIn int    `json:"refresh_expires_in,omitempty"`
+		AccessToken string `json:"access_token"`
+		TokenType   string `json:"token_type"`
+		ExpiresIn   int    `json:"expires_in"`
 	}
 )
 
@@ -51,11 +49,7 @@ type UserManager interface {
 
 	Authenticate(ctx context.Context, username, password string) (TokenResponse, error)
 
-	Revoke(ctx context.Context, refreshToken string) error
-
 	Login(r *http.Request, w http.ResponseWriter)
-
-	Logout(r *http.Request, w http.ResponseWriter)
 	// GetLoginUser get the current login user
 	GetLoginUser(r *http.Request) (string, error)
 	// AddUser adds a new user.

@@ -6,7 +6,7 @@
 - `syncstation/`: HTTP Upgrade station sync ingress (`POST /sync/station`), session registry, and live snapshot proxy.
 - `relay/`: stateless HTTP relay server (`GET /relay/config`, `GET /relay/feed`) and downstream pull client with v1 404 fallback.
 - `db/`: PostgreSQL data access (`items`, `item_data`, `status_events`, `sync_state`, unified `Ingest` in `ingest.go`, legacy migration in `migrate.go`). `queryAll` in `query.go` is the helper for multi-row queries.
-- `auth/`: Keycloak integration, JWT, and permission checks.
+- `auth/`: JWT user manager and Postgres permission checks.
 - `global/`: config loading and shared runtime state.
 - `test/`: integration-test database setup.
 - `schema.sql`: baseline PG 14+ schema; `docs/server/api-guide.md`: endpoint usage guide.

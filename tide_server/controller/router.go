@@ -54,7 +54,6 @@ func setupRouter() http.Handler {
 
 	// Auth routes.
 	handle(http.MethodPost, "/auth/login", AuthLogin)
-	handle(http.MethodPost, "/auth/logout", AuthLogout, authMW...)
 	handle(http.MethodPost, "/auth/register", Register)
 	handle(http.MethodGet, "/auth/me", GetCurrentUser, authMW...)
 	handle(http.MethodPut, "/auth/me", UpdateCurrentUser, authMW...)
@@ -101,7 +100,6 @@ func setupRouter() http.Handler {
 	handle(http.MethodPost, "/stations", CreateStation, adminMW...)
 	handle(http.MethodPut, "/stations/{station_id}", UpdateStation, adminMW...)
 	handle(http.MethodDelete, "/stations/{station_id}", DeleteStation, adminMW...)
-	handle(http.MethodPut, "/stations/{station_id}/devices/{name}", UpdateDevice, adminMW...)
 	handle(http.MethodGet, "/stations/{station_id}/cameras/{name}/live-snapshot", CameraLiveSnapshot, validateMiddleware, validateLiveSnapshotMiddleware)
 	handle(http.MethodGet, "/stations/{station_id}/cameras/{name}/snapshots", CameraLatestSnapshots, authMW...)
 

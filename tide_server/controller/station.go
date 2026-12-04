@@ -178,60 +178,6 @@ func ListDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, nonNilSlice(devices))
 }
 
-type updateDeviceRequest struct {
-	Specs           json.RawMessage `json:"specs"`
-	LastMaintenance custype.UnixMs  `json:"last_maintenance"`
-}
-
-func UpdateDevice(w http.ResponseWriter, r *http.Request) {
-	stationID, err := uuid.Parse(r.PathValue("station_id"))
-	if err != nil {
-		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id")
-		return
-	}
-	name := strings.TrimSpace(r.PathValue("name"))
-	if name == "" {
-		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "device name is required")
-		return
-	}
-	var req updateDeviceRequest
-	if !readJSONOrProblem(w, r, &req) {
-		return
-	}
-
-	editMu.Lock()
-	defer editMu.Unlock()
-
-	// Can only edit local stations.
-	if up, err := db.IsUpstreamStation(stationID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, errCodeNotFound, "station not found")
-		} else {
-			slog.Error("Failed to look up station for device edit", "station_id", stationID, "error", err)
-			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to load station")
-		}
-		return
-	} else if up {
-		writeProblem(w, http.StatusForbidden, errCodeUpstreamStationReadonly, "cannot modify devices on an upstream station")
-		return
-	}
-
-	device := db.Device{
-		StationId:       stationID,
-		Name:            name,
-		Specs:           req.Specs,
-		LastMaintenance: req.LastMaintenance,
-	}
-	if err := db.EditDevice(device); err != nil {
-		slog.Error("Failed to edit device", "device", device.Name, "error", err)
-		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to update device")
-		return
-	}
-	bumpConfigAndNotify()
-	hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgSyncDevice, Body: device}, nil)
-	writeJSON(w, http.StatusOK, device)
-}
-
 func ListDeviceRecords(w http.ResponseWriter, _ *http.Request) {
 	deviceRecords, err := db.GetDeviceRecords()
 	if err != nil {

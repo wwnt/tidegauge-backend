@@ -28,6 +28,11 @@ type JwtManager struct {
 // MinRecommendedSigningKeyBytes is the minimum HS256 secret length recommended by RFC 7518 §3.2.
 const MinRecommendedSigningKeyBytes = 32
 
+const (
+	BearerPrefix    = "Bearer "
+	BearerPrefixLen = len(BearerPrefix)
+)
+
 // ResolveSigningKey returns the JWT HMAC signing key from a configured secret string.
 // When configuredSecret is empty/whitespace, a 32-byte ephemeral random key is generated
 // and ephemeral is returned as true so the caller can warn operators that active sessions
@@ -49,8 +54,7 @@ func NewJwt(db *sql.DB, signingKey []byte, issuer string, expire time.Duration) 
 }
 
 // CheckUserPwd checks username/password against stored password hashes in users.password_hash.
-// 待审批/已禁用的账号（role < NormalUser）一律视为校验失败，不能登录——
-// 与 Keycloak 模式下禁用账号拿不到令牌的行为一致。
+// 待审批/已禁用的账号（role < NormalUser）一律视为校验失败，不能登录。
 func (j *JwtManager) CheckUserPwd(username, password string) bool {
 	if username == "" || password == "" {
 		return false
@@ -91,17 +95,10 @@ func (j *JwtManager) Authenticate(_ context.Context, username, password string) 
 		return auth.TokenResponse{}, err
 	}
 	return auth.TokenResponse{
-		AccessToken:      signed,
-		TokenType:        "Bearer",
-		ExpiresIn:        int(j.expire.Seconds()),
-		RefreshExpiresIn: 0,
-		RefreshToken:     "",
+		AccessToken: signed,
+		TokenType:   "Bearer",
+		ExpiresIn:   int(j.expire.Seconds()),
 	}, nil
-}
-
-// Revoke currently has no server-side JWT revocation state.
-func (j *JwtManager) Revoke(_ context.Context, _ string) error {
-	return nil
 }
 
 // Login reads username/password from form and returns a JSON token compatible with upstreamauth clients.
@@ -117,11 +114,6 @@ func (j *JwtManager) Login(r *http.Request, w http.ResponseWriter) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-// Logout currently has no server-side token revocation; respond with 204.
-func (j *JwtManager) Logout(_ *http.Request, w http.ResponseWriter) {
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // GetLoginUser extracts token from Authorization header (Bearer), cookie "token", or query param "token" and validates it.
@@ -242,7 +234,7 @@ func (j *JwtManager) EditUser(user auth.User) error {
 	return tx.Commit()
 }
 
-// ListUsers lists users by condition as in Keycloak implementation.
+// ListUsers lists users filtered by role comparison condition (-1: <=, 0: =, 1: >=).
 func (j *JwtManager) ListUsers(condition int, role int) (users []auth.User, err error) {
 	return listUsersFromDB(j.db, condition, role)
 }

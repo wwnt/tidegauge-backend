@@ -3,7 +3,6 @@ package controller
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 )
 
@@ -74,24 +73,6 @@ func readJSON(r *http.Request, dst any) error {
 
 func readJSONOrProblem(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := readJSON(r, dst); err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			writeProblem(w, http.StatusRequestEntityTooLarge, errCodePayloadTooLarge, "request body exceeds size limit")
-			return false
-		}
-		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid JSON request body")
-		return false
-	}
-	return true
-}
-
-func readOptionalJSONOrProblem(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if r.Body == nil {
-		return true
-	}
-	if err := readJSON(r, dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return true
-		}
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeProblem(w, http.StatusRequestEntityTooLarge, errCodePayloadTooLarge, "request body exceeds size limit")
 			return false

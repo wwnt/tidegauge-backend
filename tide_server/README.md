@@ -11,7 +11,6 @@
 
 - Postgresql (14 or newer)
 - Syncthing
-- Keycloak (optional; built-in JWT login is used if `keycloak.base_path` is empty)
 
 # 2. Install third party
 
@@ -19,19 +18,7 @@
 
 Following https://www.postgresql.org/download/
 
-## 2.2. Keycloak
-
-Following https://www.keycloak.org/guides#getting-started
-
-Edit `conf/keycloak.conf` to use postgresql as database.
-
-Create a realm named `tidegauge` and a client named `myclient`.
-
-Disable some required actions:
-
-![keycloak_actions](../resources/keycloak_actions.jpg)
-
-## 2.3. Syncthing
+## 2.2. Syncthing
 
 Following https://docs.syncthing.net/users/autostart.html
 
@@ -48,8 +35,7 @@ Upgrading an existing deployment from per-item tables (`item_status_log`, `rpi_s
 `-migrate` upgrades columns/tables idempotently, copies all historical item data, status logs, and Raspberry Pi CPU temperatures into the unified tables, verifies row counts, and leaves legacy tables untouched for manual inspection/cleanup. Use `-migrate-verify-only` to re-check counts without modifying data.
 
 `schema.sql` creates a built-in super admin, `tgm-admin`, with the initial password `123456`.
-When the server runs without Keycloak (no `keycloak.base_path` in the config, i.e. local JWT login),
-that account can log in right away: **change its password immediately after the first login**
+That account can log in right away: **change its password immediately after the first login**
 (`PUT /auth/me` with the new password). The server logs a `SECURITY` error at every start
 while the default password is still in use.
 Also set `jwt.secret` (at least 32 random characters) in `config.json` if you want issued JWT sessions

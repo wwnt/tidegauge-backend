@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -17,7 +16,6 @@ import (
 	"tide/tide_server/controller"
 	"tide/tide_server/db"
 	"tide/tide_server/global"
-	"tide/tide_server/test"
 )
 
 func init() {
@@ -25,7 +23,6 @@ func init() {
 }
 
 func main() {
-	initKeycloak := flag.Bool("initKeycloak", false, "initialize keycloak")
 	migrate := flag.Bool("migrate", false, "upgrade Postgres schema and migrate legacy tables, then exit")
 	migrateVerifyOnly := flag.Bool("migrate-verify-only", false, "verify legacy migration counts without writing, then exit")
 	wkDir := flag.String("dir", ".", "working dir")
@@ -38,21 +35,6 @@ func main() {
 	}
 
 	global.ReadConfig(*cfgName)
-
-	if *initKeycloak {
-		scanner := bufio.NewScanner(os.Stdin)
-		fmt.Print("Enter password for Superadmin (The first user on install will be the superadmin. A superadmin can adjust other users' privileges, including making them admin.): ")
-		var adminPassword string
-		if scanner.Scan() {
-			adminPassword = scanner.Text()
-		}
-
-		if err := scanner.Err(); err != nil {
-			log.Fatal(err)
-		}
-		test.InitKeycloak(test.AdminUsername, adminPassword, false)
-		return
-	}
 
 	if *migrate || *migrateVerifyOnly {
 		if err := db.OpenForMigration(); err != nil {

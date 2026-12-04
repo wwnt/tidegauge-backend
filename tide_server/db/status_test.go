@@ -13,17 +13,6 @@ func (s *dbSuite) TestGetItemStatusLogs() {
 	s.Equal(station1StatusLogs, got)
 }
 
-func (s *dbSuite) TestPagedItemStatusLogs() {
-	got, err := PagedItemStatusLogs(1, 10)
-	s.Require().NoError(err)
-
-	want := pagedItemStatusLogStruct{Total: len(station1StatusLogs), Data: []common.StationIdItemStatusStruct{
-		{StationId: station1.Id, ItemStatusStruct: station1StatusLogs[1].ItemStatusStruct},
-		{StationId: station1.Id, ItemStatusStruct: station1StatusLogs[0].ItemStatusStruct},
-	}}
-	s.Equal(want, got)
-}
-
 func (s *dbSuite) TestSaveItemStatusLog() {
 	got, err := SaveItemStatusLog(station1.Id, 0, item1.Name, common.Normal, time.Now())
 	s.Require().NoError(err)

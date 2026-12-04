@@ -67,45 +67,33 @@ func Init(lc *lifecycle.Lifecycle) {
 		startExternalSeaRefresh(lc)
 	}
 
-	if global.Config.Keycloak.BasePath != "" {
-		userManager = usermanager.NewKeycloak(
-			db.TideDB,
-			global.Config.Keycloak.BasePath,
-			global.Config.Keycloak.MasterUsername,
-			global.Config.Keycloak.MasterPassword,
-			global.Config.Keycloak.Realm,
-			global.Config.Keycloak.ClientId,
-			global.Config.Keycloak.ClientSecret,
-		)
-	} else {
-		key, ephemeral, err := usermanager.ResolveSigningKey(global.Config.Jwt.Secret)
-		if err != nil {
-			slog.Error("Failed to initialize JWT signing key", "error", err)
-			os.Exit(1)
-		}
-		if ephemeral {
-			slog.Warn("jwt.secret is not configured; using an ephemeral signing key (all active sessions will expire on server restart)")
-		} else if len(key) < usermanager.MinRecommendedSigningKeyBytes {
-			slog.Warn("jwt.secret is shorter than recommended length for HS256",
-				"length", len(key), "recommended_min", usermanager.MinRecommendedSigningKeyBytes)
-		}
-		expire := global.Config.Jwt.Expire * time.Second
-		if expire <= 0 {
-			expire = defaultJwtExpire
-			slog.Warn("jwt.expire is not configured, using default", "expire", expire)
-		}
-		jwtManager := usermanager.NewJwt(
-			db.TideDB,
-			key,
-			"navi-tech.net",
-			expire,
-		)
-		if jwtManager.CheckUserPwd(schemaDefaultAdminUsername, schemaDefaultAdminPassword) {
-			slog.Error("SECURITY: the built-in super admin still uses the default password from schema.sql; change it now",
-				"username", schemaDefaultAdminUsername)
-		}
-		userManager = jwtManager
+	key, ephemeral, err := usermanager.ResolveSigningKey(global.Config.Jwt.Secret)
+	if err != nil {
+		slog.Error("Failed to initialize JWT signing key", "error", err)
+		os.Exit(1)
 	}
+	if ephemeral {
+		slog.Warn("jwt.secret is not configured; using an ephemeral signing key (all active sessions will expire on server restart)")
+	} else if len(key) < usermanager.MinRecommendedSigningKeyBytes {
+		slog.Warn("jwt.secret is shorter than recommended length for HS256",
+			"length", len(key), "recommended_min", usermanager.MinRecommendedSigningKeyBytes)
+	}
+	expire := global.Config.Jwt.Expire * time.Second
+	if expire <= 0 {
+		expire = defaultJwtExpire
+		slog.Warn("jwt.expire is not configured, using default", "expire", expire)
+	}
+	jwtManager := usermanager.NewJwt(
+		db.TideDB,
+		key,
+		"navi-tech.net",
+		expire,
+	)
+	if jwtManager.CheckUserPwd(schemaDefaultAdminUsername, schemaDefaultAdminPassword) {
+		slog.Error("SECURITY: the built-in super admin still uses the default password from schema.sql; change it now",
+			"username", schemaDefaultAdminUsername)
+	}
+	userManager = jwtManager
 
 	authorization = permission.NewPostgres(db.TideDB)
 

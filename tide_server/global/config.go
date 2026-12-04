@@ -35,16 +35,8 @@ var Config struct {
 		} `json:"gnss"`
 		DataDelaySec time.Duration `json:"data_delay_sec"`
 	} `json:"tide"`
-	Smtp     smtpConfigStruct `json:"smtp"`
-	Keycloak struct {
-		BasePath       string `json:"base_path"`
-		MasterUsername string `json:"master_username"`
-		MasterPassword string `json:"master_password"`
-		Realm          string `json:"realm"`
-		ClientId       string `json:"client_id"`
-		ClientSecret   string `json:"client_secret"`
-	} `json:"keycloak"`
-	Jwt struct {
+	Smtp smtpConfigStruct `json:"smtp"`
+	Jwt  struct {
 		Secret string        `json:"secret"`
 		Expire time.Duration `json:"expire"`
 	} `json:"jwt"`

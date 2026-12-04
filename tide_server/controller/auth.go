@@ -48,21 +48,6 @@ func AuthLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-type logoutRequest struct {
-	RefreshToken string `json:"refresh_token"`
-}
-
-func AuthLogout(w http.ResponseWriter, r *http.Request) {
-	var req logoutRequest
-	if !readOptionalJSONOrProblem(w, r, &req) {
-		return
-	}
-	if err := userManager.Revoke(r.Context(), req.RefreshToken); err != nil {
-		slog.Warn("Failed to revoke session during logout", "username", requestUsername(r), "error", err)
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
 type registerRequest struct {
 	Username string `json:"username"`
 	Email    string `json:"email"`
