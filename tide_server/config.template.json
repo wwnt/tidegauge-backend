@@ -40,6 +40,10 @@
         "client_id": "tgm-client",
         "client_secret": "!!!secret!!!"
     },
+    "jwt": {
+        "secret": "",
+        "expire": 21600
+    },
     "external_sea": {
         "proxy": "",
         "ioc_interval_min": 10,

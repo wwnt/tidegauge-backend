@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"log/slog"
@@ -79,10 +78,16 @@ func Init(lc *lifecycle.Lifecycle) {
 			global.Config.Keycloak.ClientSecret,
 		)
 	} else {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			slog.Error("Failed to generate JWT signing key", "error", err)
+		key, ephemeral, err := usermanager.ResolveSigningKey(global.Config.Jwt.Secret)
+		if err != nil {
+			slog.Error("Failed to initialize JWT signing key", "error", err)
 			os.Exit(1)
+		}
+		if ephemeral {
+			slog.Warn("jwt.secret is not configured; using an ephemeral signing key (all active sessions will expire on server restart)")
+		} else if len(key) < usermanager.MinRecommendedSigningKeyBytes {
+			slog.Warn("jwt.secret is shorter than recommended length for HS256",
+				"length", len(key), "recommended_min", usermanager.MinRecommendedSigningKeyBytes)
 		}
 		expire := global.Config.Jwt.Expire * time.Second
 		if expire <= 0 {

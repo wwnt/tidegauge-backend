@@ -22,14 +22,14 @@ import (
 const sateAltimetryCacheControl = "public, max-age=2592000, immutable"
 
 func GetSateAltimetry(w http.ResponseWriter, r *http.Request) {
-	tn := strings.TrimSpace(r.URL.Query().Get("tableName"))
+	tn := strings.TrimSpace(r.PathValue("table_name"))
 	if tn == "" || common.ContainsIllegalCharacter(tn) {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid altimetry table name")
 		return
 	}
 	dir := strings.TrimSpace(global.Config.ExternalSea.SateAltimetryDir)
 	if dir == "" {
-		w.WriteHeader(http.StatusNotFound)
+		writeProblem(w, http.StatusNotFound, errCodeNotFound, "satellite altimetry data not configured")
 		return
 	}
 
@@ -40,7 +40,7 @@ func GetSateAltimetry(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		slog.Error("Failed to open satellite altimetry file", "path", gzPath, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to open altimetry data")
 		return
 	}
 
@@ -48,11 +48,11 @@ func GetSateAltimetry(w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(plainPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			w.WriteHeader(http.StatusNotFound)
+			writeProblem(w, http.StatusNotFound, errCodeNotFound, "altimetry dataset not found")
 			return
 		}
 		slog.Error("Failed to open satellite altimetry file", "path", plainPath, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to open altimetry data")
 		return
 	}
 	defer func() { _ = f.Close() }()
@@ -82,7 +82,7 @@ func serveGzipJSONFile(w http.ResponseWriter, r *http.Request, f *os.File) {
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		slog.Error("Failed to decode gzip satellite altimetry file", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to decode altimetry data")
 		return
 	}
 	defer func() { _ = gz.Close() }()
@@ -117,67 +117,67 @@ func acceptsGzip(r *http.Request) bool {
 func GetSeaLevel(w http.ResponseWriter, _ *http.Request) {
 	ss, err := db.GetSeaLevel()
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query sea level data")
 		return
 	}
-	writeJSON(w, http.StatusOK, ss)
+	writeJSON(w, http.StatusOK, nonNilSlice(ss))
 }
 
 func GetGlossDataList(w http.ResponseWriter, _ *http.Request) {
 	ss, err := db.GetGlossData()
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query GLOSS stations")
 		return
 	}
-	writeJSON(w, http.StatusOK, ss)
+	writeJSON(w, http.StatusOK, nonNilSlice(ss))
 }
 
 func GetSonelDataList(w http.ResponseWriter, _ *http.Request) {
 	ds, err := db.GetSonelData()
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query SONEL stations")
 		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	writeJSON(w, http.StatusOK, nonNilSlice(ds))
 }
 
 func GetPsmslDataList(w http.ResponseWriter, _ *http.Request) {
 	ds, err := db.GetPsmslData()
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query PSMSL stations")
 		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	writeJSON(w, http.StatusOK, nonNilSlice(ds))
 }
 
 func IOCHistory(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+	code := strings.TrimSpace(r.PathValue("code"))
+	if code == "" {
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "station code is required")
 		return
 	}
-	// 本接口无需登录。id 必须转义后再拼进 URL，否则调用方可以借它给第三方站点追加任意
+	// 本接口无需登录。code 必须转义后再拼进 URL，否则调用方可以借它给第三方站点追加任意
 	// 查询参数；请求绑定到入站请求的 context 并带超时，客户端断开或对端挂起时不会一直占着。
-	iocURL := "https://www.ioc-sealevelmonitoring.org/bgraph.php?code=" + url.QueryEscape(id) + "&output=tab&period=0.5"
+	iocURL := "https://www.ioc-sealevelmonitoring.org/bgraph.php?code=" + url.QueryEscape(code) + "&output=tab&period=0.5"
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, iocURL, nil)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station code")
 		return
 	}
 	resp, err := getExternalHTTPClient().Do(req)
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to query IOC service")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "IOC service returned non-200 status")
 		return
 	}
 	doc, err := goquery.NewDocumentFromReader(resp.Body)
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to parse IOC response")
 		return
 	}
 

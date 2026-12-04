@@ -1,6 +1,8 @@
 package global
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -29,5 +31,34 @@ func TestPgConfigDSNRoundTrip(t *testing.T) {
 	}
 	if parsed.Database != "override" {
 		t.Fatalf("database = %q, want the explicit override", parsed.Database)
+	}
+}
+
+func TestJwtConfigUnmarshalAndTemplate(t *testing.T) {
+	orig := Config
+	t.Cleanup(func() { Config = orig })
+
+	b, err := os.ReadFile("../config.template.json")
+	if err != nil {
+		t.Fatalf("read config.template.json: %v", err)
+	}
+	Config.Jwt.Secret = "stale"
+	Config.Jwt.Expire = 0
+	if err := json.Unmarshal(b, &Config); err != nil {
+		t.Fatalf("unmarshal config.template.json: %v", err)
+	}
+	if Config.Jwt.Expire != 21600 {
+		t.Fatalf("template jwt.expire = %d, want 21600", Config.Jwt.Expire)
+	}
+	if Config.Jwt.Secret != "" {
+		t.Fatalf("template jwt.secret must be empty, got %q", Config.Jwt.Secret)
+	}
+
+	raw := []byte(`{"jwt":{"secret":"0123456789abcdef0123456789abcdef","expire":7200}}`)
+	if err := json.Unmarshal(raw, &Config); err != nil {
+		t.Fatalf("unmarshal jwt config: %v", err)
+	}
+	if Config.Jwt.Secret != "0123456789abcdef0123456789abcdef" || Config.Jwt.Expire != 7200 {
+		t.Fatalf("unexpected jwt config: secret=%q expire=%d", Config.Jwt.Secret, Config.Jwt.Expire)
 	}
 }

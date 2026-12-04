@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,11 +46,10 @@ func doJSON(t *testing.T, method, path, token string, body any) *httptest.Respon
 
 func login(t *testing.T, username, password string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, loginPath, strings.NewReader("username="+username+"&password="+password))
-	require.NoError(t, err)
-	addPostFormContentHeader(req)
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
+	w := doJSON(t, http.MethodPost, "/auth/login", "", loginRequest{
+		Username: username,
+		Password: password,
+	})
 	if w.Code != http.StatusOK {
 		return w.Code, ""
 	}
@@ -67,8 +67,7 @@ func userRole(t *testing.T, username string) (int, bool) {
 	return user.Role, true
 }
 
-// 待审批/被禁用的账号（role -1）既不能登录，也不能凭旧令牌访问接口，更不能走进
-// EditUser 的管理员分支给自己造一个管理员。
+// 待审批/被禁用的账号（role -1）既不能登录，也不能凭旧令牌访问接口，更不能调用管理员接口提权。
 func TestDisabledAccountCannotAuthenticateOrEscalate(t *testing.T) {
 	const (
 		pending  = "sec_pending"
@@ -82,12 +81,12 @@ func TestDisabledAccountCannotAuthenticateOrEscalate(t *testing.T) {
 	_ = userManager.DelUser(pending)
 	_ = userManager.DelUser(minted)
 
-	w := doJSON(t, http.MethodPost, "/applyAccount", "", auth.UserBaseInfo{Username: pending, Password: password})
-	require.Equal(t, http.StatusOK, w.Code)
+	w := doJSON(t, http.MethodPost, "/auth/register", "", registerRequest{Username: pending, Password: password})
+	require.Equal(t, http.StatusCreated, w.Code)
 
-	// 同名再申请一次必须是明确的冲突，而不是 200 空响应。
-	w = doJSON(t, http.MethodPost, "/applyAccount", "", auth.UserBaseInfo{Username: pending, Password: "other"})
-	require.Equal(t, http.StatusConflict, w.Code)
+	// 同名再申请一次必须是明确的 409 Conflict RFC 9457 错误，而不是 200 空响应。
+	w = doJSON(t, http.MethodPost, "/auth/register", "", registerRequest{Username: pending, Password: "other"})
+	requireProblem(t, w, http.StatusConflict, errCodeUsernameExists)
 
 	code, _ := login(t, pending, password)
 	require.Equal(t, http.StatusUnauthorized, code, "a pending account must not be able to log in")
@@ -95,42 +94,45 @@ func TestDisabledAccountCannotAuthenticateOrEscalate(t *testing.T) {
 	// 审批通过后可以登录，拿到一个有效令牌。
 	code, adminToken := login(t, test.AdminUsername, test.AdminPassword)
 	require.Equal(t, http.StatusOK, code)
-	w = doJSON(t, http.MethodPost, "/passApplication", adminToken, []string{pending})
-	require.Equal(t, http.StatusOK, w.Code)
+	w = doJSON(t, http.MethodPost, "/users/applications/approve", adminToken, usernamesRequest{Usernames: []string{pending}})
+	require.Equal(t, http.StatusNoContent, w.Code)
 	code, userToken := login(t, pending, password)
 	require.Equal(t, http.StatusOK, code)
 
-	// 普通用户试图通过 /editUser 新建管理员：只会改到自己的基本信息。
-	w = doJSON(t, http.MethodPost, "/editUser", userToken, auth.User{
+	// 普通用户不能调用管理员新建用户接口。
+	w = doJSON(t, http.MethodPost, "/users", userToken, auth.User{
 		UserBaseInfo:  auth.UserBaseInfo{Username: minted, Password: "x"},
 		UserAuthority: auth.UserAuthority{Role: auth.Admin},
 	})
-	require.Equal(t, http.StatusOK, w.Code)
+	requireProblem(t, w, http.StatusForbidden, errCodeForbidden)
 	_, exists := userRole(t, minted)
 	require.False(t, exists, "a normal user must not be able to create accounts")
-	// 上一步把自己的密码改成了 "x"（普通用户分支只认自己的用户名）。
+
+	// 普通用户只能通过 PUT /auth/me 修改自己的密码/邮箱。
+	w = doJSON(t, http.MethodPut, "/auth/me", userToken, updateCurrentUserRequest{Email: "p@example.com", Password: "x"})
+	require.Equal(t, http.StatusOK, w.Code)
 	code, userToken = login(t, pending, "x")
 	require.Equal(t, http.StatusOK, code)
 
 	// 管理员把该用户禁用：旧令牌立即失效，重新登录也不行。
-	w = doJSON(t, http.MethodPost, "/editUser", adminToken, auth.User{
-		UserBaseInfo:  auth.UserBaseInfo{Username: pending},
-		UserAuthority: auth.UserAuthority{Role: auth.DisabledUser},
+	w = doJSON(t, http.MethodPut, "/users/"+pending, adminToken, updateUserRequest{
+		Email: "p@example.com",
+		Role:  auth.DisabledUser,
 	})
 	require.Equal(t, http.StatusOK, w.Code)
 	role, exists := userRole(t, pending)
 	require.True(t, exists)
 	require.Equal(t, auth.DisabledUser, role)
 
-	w = doJSON(t, http.MethodGet, "/userInfo", userToken, nil)
-	require.Equal(t, http.StatusForbidden, w.Code, "a token issued before the account was disabled must stop working")
+	w = doJSON(t, http.MethodGet, "/auth/me", userToken, nil)
+	requireProblem(t, w, http.StatusForbidden, errCodeAccountDisabled)
 
-	// 关键：禁用账号凭旧令牌调用 /editUser 不得进入管理员分支。
-	w = doJSON(t, http.MethodPost, "/editUser", userToken, auth.User{
+	// 关键：禁用账号凭旧令牌调用管理接口必须返回 403。
+	w = doJSON(t, http.MethodPost, "/users", userToken, auth.User{
 		UserBaseInfo:  auth.UserBaseInfo{Username: minted, Password: "x"},
 		UserAuthority: auth.UserAuthority{Role: auth.Admin},
 	})
-	require.Equal(t, http.StatusForbidden, w.Code)
+	requireProblem(t, w, http.StatusForbidden, errCodeAccountDisabled)
 	_, exists = userRole(t, minted)
 	require.False(t, exists, "a disabled account must not be able to mint an admin")
 
@@ -140,7 +142,7 @@ func TestDisabledAccountCannotAuthenticateOrEscalate(t *testing.T) {
 
 func TestPprofRequiresAdmin(t *testing.T) {
 	w := doJSON(t, http.MethodGet, "/debug/pprof/cmdline", "", nil)
-	require.Equal(t, http.StatusUnauthorized, w.Code)
+	requireProblem(t, w, http.StatusUnauthorized, errCodeUnauthorized)
 
 	code, adminToken := login(t, test.AdminUsername, test.AdminPassword)
 	require.Equal(t, http.StatusOK, code)
@@ -150,35 +152,49 @@ func TestPprofRequiresAdmin(t *testing.T) {
 
 func TestRequestBodyLimit(t *testing.T) {
 	huge := `{"username":"sec_big","password":"` + strings.Repeat("a", maxRequestBodyBytes+1) + `"}`
-	req, err := http.NewRequest(http.MethodPost, "/applyAccount", strings.NewReader(huge))
+	req, err := http.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(huge))
 	require.NoError(t, err)
 	addJsonContentHeader(req)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	require.Equal(t, http.StatusBadRequest, w.Code)
+	requireProblem(t, w, http.StatusRequestEntityTooLarge, errCodePayloadTooLarge)
 	_, exists := userRole(t, "sec_big")
 	require.False(t, exists)
 }
 
-func TestListUpstreamHidesPassword(t *testing.T) {
+func TestUpstreamsHidePasswordAndReturnID(t *testing.T) {
 	truncateDB(t)
-	upstream := db.Upstream{Username: "relay-user", Password: "relay-secret", Url: "http://127.0.0.1:1"}
-	require.NoError(t, db.EditUpstream(&upstream))
-
 	code, adminToken := login(t, test.AdminUsername, test.AdminPassword)
 	require.Equal(t, http.StatusOK, code)
-	w := doJSON(t, http.MethodGet, "/listUpstream", adminToken, nil)
+
+	w := doJSON(t, http.MethodPost, "/upstreams", adminToken, upstreamRequest{
+		Username: "relay-user",
+		Password: "relay-secret",
+		Url:      "http://127.0.0.1:1",
+	})
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.NotContains(t, w.Body.String(), "relay-secret")
+	var created upstreamResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+	require.Greater(t, created.Id, 0)
+	require.Equal(t, "relay-user", created.Username)
+
+	t.Cleanup(func() {
+		_ = doJSON(t, http.MethodDelete, "/upstreams/"+strconv.Itoa(created.Id), adminToken, nil)
+	})
+
+	w = doJSON(t, http.MethodGet, "/upstreams", adminToken, nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NotContains(t, w.Body.String(), "relay-secret")
 
-	var got []db.Upstream
+	var got []upstreamResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 	require.Len(t, got, 1)
+	require.Equal(t, created.Id, got[0].Id)
 	require.Equal(t, "relay-user", got[0].Username)
-	require.Empty(t, got[0].Password)
 }
 
-// /editPermission 不带 scopes（或为 null）表示"清空权限"，不能被 hub 当成"不限制"。
+// PUT /permissions/{username} 不带 scopes（或为 null）表示"清空权限"，不能被 hub 当成"不限制"。
 func TestEditPermissionNullScopesRevokesLiveSubscriptions(t *testing.T) {
 	const username = "sec_scopes"
 	t.Cleanup(func() { _ = userManager.DelUser(username) })
@@ -189,7 +205,6 @@ func TestEditPermissionNullScopesRevokesLiveSubscriptions(t *testing.T) {
 	}))
 
 	stationItem := common.StationItemStruct{StationId: uuid.New(), ItemName: "sec_item"}
-	// 直接用 pubsub.NewSubscriber（没有后台转发 goroutine），消息留在 Ch 里便于断言。
 	subscriber := pubsub.NewSubscriber(10, nil)
 	hub.TrackSubscriber(username, subscriber, connTypeWebBrowser)
 	t.Cleanup(func() { hub.UntrackSubscriber(username, subscriber) })
@@ -201,8 +216,9 @@ func TestEditPermissionNullScopesRevokesLiveSubscriptions(t *testing.T) {
 
 	code, adminToken := login(t, test.AdminUsername, test.AdminPassword)
 	require.Equal(t, http.StatusOK, code)
-	w := doJSON(t, http.MethodPost, "/editPermission", adminToken, map[string]any{"username": username})
+	w := doJSON(t, http.MethodPut, "/permissions/"+username, adminToken, map[string]any{})
 	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "{}", strings.TrimSpace(w.Body.String()))
 
 	hub.Publish(BrokerData, "after", stationItem)
 	require.Empty(t, subscriber.Ch, "clearing a user's permissions must drop their live data subscription")
@@ -219,7 +235,6 @@ func TestHandleSyncClientConnStopsWhenUpstreamCanceled(t *testing.T) {
 	t.Cleanup(func() { _ = clientConn.Close() })
 	t.Cleanup(func() { _ = serverConn.Close() })
 
-	// 对端只维持 yamux 会话、接受流，但什么都不发：客户端会一直停在全量同步的第一次读上。
 	serverSession, err := yamux.Server(serverConn, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = serverSession.Close() })
@@ -278,7 +293,6 @@ func TestIncrementSyncConfigClientDoesNotAliasMessageBodies(t *testing.T) {
 	const events = 3
 	encoder := json.NewEncoder(server)
 	for i := 1; i <= events; i++ {
-		// 每条事件的状态文本长度不同，复用缓冲区时旧内容会被覆盖或残留。
 		require.NoError(t, encoder.Encode(SendMsgStruct{Type: kMsgUpdateStationStatus, Body: common.StationStatusStruct{
 			StationId:  stationID,
 			Identifier: "alias-station",
@@ -295,7 +309,6 @@ func TestIncrementSyncConfigClientDoesNotAliasMessageBodies(t *testing.T) {
 		t.Fatal("incrementSyncConfigClient did not return after the stream closed")
 	}
 
-	// 全部事件处理完之后再逐条检查：此时如果缓冲区被复用，前面的消息体已经被改写。
 	for i := 1; i <= events; i++ {
 		var raw any
 		select {

@@ -27,7 +27,7 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-func ListCameraStatusPermission(w http.ResponseWriter, r *http.Request) {
+func ListCameraPermissions(w http.ResponseWriter, r *http.Request) {
 	var username string
 	role := requestRole(r)
 	if role >= auth.Admin {
@@ -40,12 +40,16 @@ func ListCameraStatusPermission(w http.ResponseWriter, r *http.Request) {
 		stations, err := db.GetStations()
 		if err != nil {
 			slog.Error("Failed to get stations for camera permissions", "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to load camera permissions")
 			return
 		}
-		permission := make(map[uuid.UUID]json.RawMessage)
+		permission := make(map[uuid.UUID][]string, len(stations))
 		for _, item := range stations {
-			permission[item.Id] = item.Cameras
+			var cams []string
+			if len(item.Cameras) > 0 && string(item.Cameras) != "null" {
+				_ = json.Unmarshal(item.Cameras, &cams)
+			}
+			permission[item.Id] = nonNilSlice(cams)
 		}
 		writeJSON(w, http.StatusOK, permission)
 		return
@@ -54,74 +58,68 @@ func ListCameraStatusPermission(w http.ResponseWriter, r *http.Request) {
 	permission, err := authorization.GetCameraStatusPermissions(username)
 	if err != nil {
 		slog.Error("Failed to get camera status permissions", "username", username, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to load camera permissions")
 		return
 	}
-	writeJSON(w, http.StatusOK, permission)
+	writeJSON(w, http.StatusOK, nonNilMap(permission))
 }
 
-func EditCameraStatusPermission(w http.ResponseWriter, r *http.Request) {
-	var permission struct {
-		Username string                 `json:"username"`
-		Scopes   map[uuid.UUID][]string `json:"scopes"`
-	}
-	if !readJSONOrBadRequest(w, r, &permission) {
+func UpdateCameraPermissions(w http.ResponseWriter, r *http.Request) {
+	username := strings.ToLower(strings.TrimSpace(r.PathValue("username")))
+	if username == "" {
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "username is required")
 		return
 	}
-	if permission.Username == "" {
-		w.WriteHeader(http.StatusBadRequest)
+	var req struct {
+		Scopes map[uuid.UUID][]string `json:"scopes"`
+	}
+	if !readJSONOrProblem(w, r, &req) {
 		return
+	}
+	if req.Scopes == nil {
+		req.Scopes = map[uuid.UUID][]string{}
 	}
 
-	dstUser, err := userManager.GetUser(permission.Username)
+	dstUser, err := userManager.GetUser(username)
 	if err != nil {
 		if errors.Is(err, auth.ErrUserNotFound) {
-			w.WriteHeader(http.StatusNotFound)
+			writeProblem(w, http.StatusNotFound, errCodeNotFound, "user not found")
 			return
 		}
-		slog.Error("Failed to get user for camera permission edit", "username", permission.Username, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		slog.Error("Failed to get user for camera permission edit", "username", username, "error", err)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to load user")
 		return
 	}
-	// can not edit admins permission
 	if dstUser.Role >= auth.Admin {
-		w.WriteHeader(http.StatusForbidden)
+		writeProblem(w, http.StatusForbidden, errCodeForbidden, "cannot edit administrator camera permissions")
 		return
 	}
-	if err = authorization.EditCameraStatusPermission(permission.Username, permission.Scopes); err != nil {
-		slog.Error("Failed to edit camera status permission", "username", permission.Username, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+	if err = authorization.EditCameraStatusPermission(username, req.Scopes); err != nil {
+		slog.Error("Failed to edit camera status permission", "username", username, "error", err)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to update camera permissions")
 		return
 	}
-	writeOK(w)
+	writeJSON(w, http.StatusOK, req.Scopes)
 }
 
-// validCameraName 拒绝会改变路径含义的摄像头名。名字来自查询参数，会被拼进快照缓存
+// validCameraName 拒绝会改变路径含义的摄像头名。名字来自路径/查询参数，会被拼进快照缓存
 // 目录的路径和发往上游的 URL。
 func validCameraName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) && !strings.ContainsRune(name, 0)
 }
 
 func CameraLiveSnapshot(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	name := r.PathValue("name")
 	if !validCameraName(name) {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid camera name")
 		return
 	}
-	rawStationID := r.URL.Query().Get("station_id")
-	if rawStationID == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	rawStationID := r.PathValue("station_id")
 	stationID, err := uuid.Parse(rawStationID)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id")
 		return
 	}
-
-	// 注意：这里没有按摄像头查权限表，只有账号级的 live_camera 开关
-	// （validateLiveSnapshotMiddleware）。是否要像 /cameraLatestSnapshot 那样再按
-	// permissions_camera_status 收紧，是权限模型上的取舍，现状保持不变。
 
 	if b, snapErr := stationServer.RequestSnapshot(stationID, name, 30*time.Second); snapErr == nil {
 		w.Header().Set("Content-Type", "image/jpeg")
@@ -129,36 +127,35 @@ func CameraLiveSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !errors.Is(snapErr, syncstation.ErrStationNotConnected) {
 		slog.Warn("Live snapshot via station stream failed", "station_id", stationID, "camera", name, "error", snapErr)
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to capture live snapshot from station")
 		return
 	}
 
 	value, ok := recvConnections.Load(stationID)
 	if !ok {
-		// 站点不在线。
-		w.WriteHeader(http.StatusServiceUnavailable)
+		writeProblem(w, http.StatusServiceUnavailable, errCodeStationOffline, "station is offline")
 		return
 	}
 	stationConn, err := value.(*yamux.Session).Open()
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to open station snapshot stream")
 		return
 	}
 	defer func() { _ = stationConn.Close() }()
 
 	if _, err := stationConn.Write([]byte{common.MsgCameraSnapShot}); err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to request station snapshot")
 		return
 	}
 	if err = json.NewEncoder(stationConn).Encode(name); err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to send camera name")
 		return
 	}
 	// v1 协议没有错误帧：站点抓图失败时直接关流，一个字节都不会发。先读完再决定状态码，
 	// 不能把空响应当成一张图片返回 200。快照大小与 v2 的帧上限一致。
 	img, err := io.ReadAll(io.LimitReader(stationConn, maxLiveSnapshotBytes))
 	if err != nil || len(img) == 0 {
-		w.WriteHeader(http.StatusBadGateway)
+		writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "station returned empty snapshot")
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
@@ -173,25 +170,40 @@ type imgInfo struct {
 	Bytes       []byte         `json:"img"`
 }
 
+// CameraLatestSnapshots serves GET /stations/{station_id}/cameras/{name}/snapshots.
+func CameraLatestSnapshots(w http.ResponseWriter, r *http.Request) {
+	serveCameraLatestSnapshots(w, r, r.PathValue("station_id"), r.PathValue("name"), r.URL.Query().Get("after"))
+}
+
+// CameraLatestSnapShot serves the compatibility GET /cameraLatestSnapshot endpoint used by relay servers.
 func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query()
-	cameraName := query.Get("name")
-	stationIDRaw := query.Get("station_id")
-	afterRaw := query.Get("after")
+	q := r.URL.Query()
+	serveCameraLatestSnapshots(w, r, q.Get("station_id"), q.Get("name"), q.Get("after"))
+}
+
+func serveCameraLatestSnapshots(w http.ResponseWriter, r *http.Request, stationIDRaw, cameraName, afterRaw string) {
 	if !validCameraName(cameraName) || stationIDRaw == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id or camera name")
 		return
 	}
 	stationID, err := uuid.Parse(stationIDRaw)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id")
 		return
 	}
-	after, _ := strconv.ParseInt(afterRaw, 10, 64)
+	var after int64
+	if afterRaw != "" {
+		parsed, err := strconv.ParseInt(afterRaw, 10, 64)
+		if err != nil {
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid after timestamp")
+			return
+		}
+		after = parsed
+	}
 
 	if requestRole(r) < auth.Admin {
 		if !authorization.CheckCameraStatusPermission(requestUsername(r), stationID, cameraName) {
-			w.WriteHeader(http.StatusUnauthorized)
+			writeProblem(w, http.StatusForbidden, errCodeForbidden, "no permission to access this camera")
 			return
 		}
 	}
@@ -199,25 +211,22 @@ func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
 	isUp, err := db.IsUpstreamStation(stationID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			w.WriteHeader(http.StatusNotFound)
+			writeProblem(w, http.StatusNotFound, errCodeNotFound, "station not found")
 		} else {
-			w.WriteHeader(http.StatusInternalServerError)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to load station")
 		}
 		return
 	}
 
-	// the station is from upstream
+	// The station is from upstream.
 	if isUp {
-		// 上游分支里的失败路径原先都是直接 return（客户端收到 200 空响应），
-		// 统一用这个标记兜底成 502。
 		responded := false
 		defer func() {
 			if !responded {
-				w.WriteHeader(http.StatusBadGateway)
+				writeProblem(w, http.StatusBadGateway, errCodeUpstreamError, "failed to fetch snapshots from upstream")
 			}
 		}()
 
-		// get the latest cache time
 		var latestCacheTS custype.UnixMs
 		cachedDirs, err := os.ReadDir(path.Join(global.Config.Tide.Camera.Storage, stationID.String(), cameraName))
 		if err != nil {
@@ -242,7 +251,6 @@ func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
 			latestCacheTS = custype.UnixMs(ts)
 		}
 
-		//get upstreams
 		ups, err := db.GetUpstreamsByStationId(stationID)
 		if err != nil {
 			slog.Error("Failed to get upstreams", "error", err)
@@ -328,16 +336,20 @@ func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
 			}
 		WriteResponse:
 			responded = true
-			writeJSON(w, http.StatusOK, imgsReturn)
+			writeJSON(w, http.StatusOK, nonNilSlice(imgsReturn))
 			break
 		}
 		return
 	}
 
-	// the station is from local
+	// The station is local.
 	imgs, err := readLocalStationImgs(stationID, cameraName)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSON(w, http.StatusOK, []imgInfo{})
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to read local snapshots")
 		return
 	}
 	start := 0
@@ -346,17 +358,19 @@ func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
 	}
 	imgs = imgs[start:]
 
-	var imgsReturn []imgInfo
+	imgsReturn := make([]imgInfo, 0, len(imgs))
 	for _, img := range slices.Backward(imgs) {
 		file, err := os.Open(path.Join(global.Config.Tide.Camera.Storage, stationID.String(), cameraName, img))
 		if err != nil {
 			slog.Error("Failed to open local snapshot", "error", err)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to read local snapshot")
 			return
 		}
 		info, err := file.Stat()
 		_ = file.Close()
 		if err != nil {
 			slog.Error("Failed to stat local snapshot", "error", err)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to read local snapshot")
 			return
 		}
 		if info.ModTime().UnixMilli() <= after {
@@ -365,6 +379,7 @@ func CameraLatestSnapShot(w http.ResponseWriter, r *http.Request) {
 		all, err := os.ReadFile(path.Join(global.Config.Tide.Camera.Storage, stationID.String(), cameraName, img))
 		if err != nil {
 			slog.Error("Failed to read local snapshot", "error", err)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to read local snapshot")
 			return
 		}
 		imgsReturn = append(imgsReturn, imgInfo{Millisecond: custype.ToUnixMs(info.ModTime()), Bytes: all})

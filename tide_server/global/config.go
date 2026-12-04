@@ -45,6 +45,7 @@ var Config struct {
 		ClientSecret   string `json:"client_secret"`
 	} `json:"keycloak"`
 	Jwt struct {
+		Secret string        `json:"secret"`
 		Expire time.Duration `json:"expire"`
 	} `json:"jwt"`
 	ExternalSea struct {

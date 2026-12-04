@@ -40,22 +40,28 @@ func setupRouter() http.Handler {
 	authMW := []Middleware{validateMiddleware}
 	adminMW := []Middleware{validateMiddleware, validateAdminMiddleware}
 
-	// Sea routes.
-	handle(http.MethodGet, "/getSeaLevelList", GetSateAltimetry)
-	handle(http.MethodGet, "/seaHeightData", GetSeaLevel)
-	handle(http.MethodGet, "/getGlossDataList", GetGlossDataList)
-	handle(http.MethodGet, "/getSonelDataList", GetSonelDataList)
-	handle(http.MethodGet, "/getPsmslDataList", GetPsmslDataList)
-	handle(http.MethodGet, "/IOCHistory", IOCHistory)
+	// External sea data routes (public BigScreen).
+	handle(http.MethodGet, "/sea/altimetry/{table_name}", GetSateAltimetry)
+	handle(http.MethodGet, "/sea/levels", GetSeaLevel)
+	handle(http.MethodGet, "/sea/gloss", GetGlossDataList)
+	handle(http.MethodGet, "/sea/sonel", GetSonelDataList)
+	handle(http.MethodGet, "/sea/psmsl", GetPsmslDataList)
+	handle(http.MethodGet, "/sea/ioc/{code}/history", IOCHistory)
 
 	// WebSocket routes.
 	handle(http.MethodGet, "/ws/global", GlobalWebsocket, upgradeWsMiddleware, validateWsMiddleware)
 	handle(http.MethodGet, "/ws/data", DataWebsocket, upgradeWsMiddleware, validateWsMiddleware)
 
 	// Auth routes.
-	handle(http.MethodPost, "/applyAccount", ApplyAccount)
+	handle(http.MethodPost, "/auth/login", AuthLogin)
+	handle(http.MethodPost, "/auth/logout", AuthLogout, authMW...)
+	handle(http.MethodPost, "/auth/register", Register)
+	handle(http.MethodGet, "/auth/me", GetCurrentUser, authMW...)
+	handle(http.MethodPut, "/auth/me", UpdateCurrentUser, authMW...)
+
+	// Server-to-server compatibility routes (used by internal/upstreamauth & older relay servers).
 	handle(http.MethodPost, loginPath, Login)
-	handle(http.MethodPost, "/logout", Logout, authMW...)
+	handle(http.MethodGet, cameraLatestSnapshotPath, CameraLatestSnapShot, authMW...)
 
 	// Station & Relay sync routes.
 	handle(http.MethodPost, syncwire.StationPath, stationServer.ServeHTTP)
@@ -66,44 +72,44 @@ func setupRouter() http.Handler {
 	handle(http.MethodPost, syncPath, Sync, validateMiddleware) // Temporary legacy v1 relay compat.
 
 	// Upstream routes.
-	handle(http.MethodGet, "/listUpstream", ListUpstream, adminMW...)
-	handle(http.MethodPost, "/editUpstream", EditUpstream, adminMW...)
-	handle(http.MethodPost, "/delUpstream", DelUpstream, adminMW...)
+	handle(http.MethodGet, "/upstreams", ListUpstreams, adminMW...)
+	handle(http.MethodPost, "/upstreams", CreateUpstream, adminMW...)
+	handle(http.MethodPut, "/upstreams/{id}", UpdateUpstream, adminMW...)
+	handle(http.MethodDelete, "/upstreams/{id}", DeleteUpstream, adminMW...)
 
-	// User routes.
-	handle(http.MethodGet, "/listUser", ListUser, adminMW...)
-	handle(http.MethodGet, "/userInfo", UserInfo, authMW...)
-	handle(http.MethodPost, "/editUser", EditUser, authMW...)
-	handle(http.MethodPost, "/passApplication", PassApplication, adminMW...)
-	handle(http.MethodPost, "/delUser", DelUser, adminMW...)
+	// User & account application routes.
+	handle(http.MethodGet, "/users", ListUsers, adminMW...)
+	handle(http.MethodPost, "/users", CreateUser, adminMW...)
+	handle(http.MethodPost, "/users/batch-delete", BatchDeleteUsers, adminMW...)
+	handle(http.MethodPost, "/users/applications/approve", ApproveApplications, adminMW...)
+	handle(http.MethodPut, "/users/{username}", UpdateUser, adminMW...)
+	handle(http.MethodDelete, "/users/{username}", DeleteUser, adminMW...)
 
 	// Permission routes.
-	handle(http.MethodGet, "/listPermission", ListPermission, authMW...)
-	handle(http.MethodPost, "/editPermission", EditPermission, adminMW...)
-	handle(http.MethodGet, "/listCameraStatusPermission", ListCameraStatusPermission, authMW...)
-	handle(http.MethodPost, "/editCameraStatusPermission", EditCameraStatusPermission, adminMW...)
+	handle(http.MethodGet, "/permissions", ListPermissions, authMW...)
+	handle(http.MethodPut, "/permissions/{username}", UpdatePermissions, adminMW...)
+	handle(http.MethodGet, "/camera-permissions", ListCameraPermissions, authMW...)
+	handle(http.MethodPut, "/camera-permissions/{username}", UpdateCameraPermissions, adminMW...)
 
-	// Data & Status routes.
-	handle(http.MethodGet, "/dataHistory", DataHistory, authMW...)
-	handle(http.MethodGet, "/statusEvents", ListStatusEvents, authMW...)
-	handle(http.MethodGet, "/statusIntervals", ListStatusIntervals, authMW...)
-	handle(http.MethodGet, "/itemStatusLogs", ListItemStatusLogs, authMW...)
+	// Telemetry (history & status) routes.
+	handle(http.MethodGet, "/data/history", DataHistory, authMW...)
+	handle(http.MethodGet, "/status/events", ListStatusEvents, authMW...)
+	handle(http.MethodGet, "/status/intervals", ListStatusIntervals, authMW...)
 
-	// Station routes.
-	handle(http.MethodGet, "/listStation", ListStation, authMW...)
-	handle(http.MethodPost, "/editStation", EditStation, adminMW...)
-	handle(http.MethodPost, "/delStation", DelStation, adminMW...)
+	// Station, device, item, and camera routes.
+	handle(http.MethodGet, "/stations", ListStations, authMW...)
+	handle(http.MethodPost, "/stations", CreateStation, adminMW...)
+	handle(http.MethodPut, "/stations/{station_id}", UpdateStation, adminMW...)
+	handle(http.MethodDelete, "/stations/{station_id}", DeleteStation, adminMW...)
+	handle(http.MethodPut, "/stations/{station_id}/devices/{name}", UpdateDevice, adminMW...)
+	handle(http.MethodGet, "/stations/{station_id}/cameras/{name}/live-snapshot", CameraLiveSnapshot, validateMiddleware, validateLiveSnapshotMiddleware)
+	handle(http.MethodGet, "/stations/{station_id}/cameras/{name}/snapshots", CameraLatestSnapshots, authMW...)
 
-	// Device routes.
-	handle(http.MethodGet, "/listDevice", ListDevice, authMW...)
-	handle(http.MethodPost, "/editDevice", EditDevice, adminMW...)
-	handle(http.MethodGet, "/listDeviceRecord", ListDeviceRecord, authMW...)
-	handle(http.MethodPost, "/editDeviceRecord", EditDeviceRecord, adminMW...)
-
-	// Item and camera routes.
-	handle(http.MethodGet, "/listItem", ListItem, authMW...)
-	handle(http.MethodGet, "/cameraSnapshot", CameraLiveSnapshot, validateMiddleware, validateLiveSnapshotMiddleware)
-	handle(http.MethodGet, cameraLatestSnapshotPath, CameraLatestSnapShot, authMW...)
+	handle(http.MethodGet, "/devices", ListDevices, authMW...)
+	handle(http.MethodGet, "/device-records", ListDeviceRecords, authMW...)
+	handle(http.MethodPost, "/device-records", CreateDeviceRecord, adminMW...)
+	handle(http.MethodPut, "/device-records/{id}", UpdateDeviceRecord, adminMW...)
+	handle(http.MethodGet, "/items", ListItems, authMW...)
 
 	registerPprofRoutes(mux, adminMW...)
 
@@ -194,7 +200,7 @@ func validateWsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, ok := requestWSConn(r)
 		if !ok {
-			w.WriteHeader(http.StatusInternalServerError)
+			writeProblem(w, http.StatusInternalServerError, errCodeInternal, "websocket connection unavailable")
 			return
 		}
 
@@ -211,7 +217,14 @@ func validateMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authRes := authenticateRequest(r)
 		if authRes.StatusCode != 0 {
-			w.WriteHeader(authRes.StatusCode)
+			switch authRes.StatusCode {
+			case http.StatusUnauthorized:
+				writeProblem(w, http.StatusUnauthorized, errCodeUnauthorized, "authentication required")
+			case http.StatusForbidden:
+				writeProblem(w, http.StatusForbidden, errCodeAccountDisabled, "account is disabled")
+			default:
+				writeProblem(w, authRes.StatusCode, errCodeInternal, "failed to verify authentication")
+			}
 			return
 		}
 		next.ServeHTTP(w, authRes.Request)
@@ -221,7 +234,7 @@ func validateMiddleware(next http.Handler) http.Handler {
 func validateAdminMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if requestRole(r) < auth.Admin {
-			w.WriteHeader(http.StatusForbidden)
+			writeProblem(w, http.StatusForbidden, errCodeForbidden, "administrator privileges required")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -231,7 +244,7 @@ func validateAdminMiddleware(next http.Handler) http.Handler {
 func validateLiveSnapshotMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if requestRole(r) < auth.Admin && !requestLiveCamera(r) {
-			w.WriteHeader(http.StatusForbidden)
+			writeProblem(w, http.StatusForbidden, errCodeForbidden, "live camera permission required")
 			return
 		}
 		next.ServeHTTP(w, r)

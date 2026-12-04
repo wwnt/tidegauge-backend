@@ -34,8 +34,14 @@ func TestGetSateAltimetryStaticFiles(t *testing.T) {
 
 	global.Config.ExternalSea.SateAltimetryDir = dir
 
+	newReq := func(tableName string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/sea/altimetry/placeholder", nil)
+		req.SetPathValue("table_name", tableName)
+		return req
+	}
+
 	t.Run("gzip passthrough when client accepts gzip", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=2020_01_01", nil)
+		req := newReq("2020_01_01")
 		req.Header.Set("Accept-Encoding", "br, gzip, deflate")
 		rec := httptest.NewRecorder()
 
@@ -54,7 +60,7 @@ func TestGetSateAltimetryStaticFiles(t *testing.T) {
 	})
 
 	t.Run("transparent gunzip when client does not accept gzip", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=2020_01_01", nil)
+		req := newReq("2020_01_01")
 		rec := httptest.NewRecorder()
 
 		GetSateAltimetry(rec, req)
@@ -64,7 +70,7 @@ func TestGetSateAltimetryStaticFiles(t *testing.T) {
 	})
 
 	t.Run("transparent gunzip when client explicitly rejects gzip q=0", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=2020_01_01", nil)
+		req := newReq("2020_01_01")
 		req.Header.Set("Accept-Encoding", "gzip;q=0, identity")
 		rec := httptest.NewRecorder()
 
@@ -75,7 +81,7 @@ func TestGetSateAltimetryStaticFiles(t *testing.T) {
 	})
 
 	t.Run("plain json fallback", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=1993_01_01", nil)
+		req := newReq("1993_01_01")
 		req.Header.Set("Accept-Encoding", "gzip")
 		rec := httptest.NewRecorder()
 
@@ -87,23 +93,23 @@ func TestGetSateAltimetryStaticFiles(t *testing.T) {
 
 	t.Run("rejects empty and illegal table names", func(t *testing.T) {
 		for _, bad := range []string{"", "../etc/passwd", "2020-01-01", "2020_01_01.json"} {
-			req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName="+bad, nil)
+			req := newReq(bad)
 			rec := httptest.NewRecorder()
 			GetSateAltimetry(rec, req)
-			require.Equal(t, http.StatusBadRequest, rec.Code, "tableName=%q", bad)
+			requireProblem(t, rec, http.StatusBadRequest, errCodeInvalidRequest)
 		}
 	})
 
 	t.Run("returns 404 for unknown table or unconfigured dir", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=9999_01_01", nil)
+		req := newReq("9999_01_01")
 		rec := httptest.NewRecorder()
 		GetSateAltimetry(rec, req)
-		require.Equal(t, http.StatusNotFound, rec.Code)
+		requireProblem(t, rec, http.StatusNotFound, errCodeNotFound)
 
 		global.Config.ExternalSea.SateAltimetryDir = ""
-		req2 := httptest.NewRequest(http.MethodGet, "/getSeaLevelList?tableName=2020_01_01", nil)
+		req2 := newReq("2020_01_01")
 		rec2 := httptest.NewRecorder()
 		GetSateAltimetry(rec2, req2)
-		require.Equal(t, http.StatusNotFound, rec2.Code)
+		requireProblem(t, rec2, http.StatusNotFound, errCodeNotFound)
 	})
 }

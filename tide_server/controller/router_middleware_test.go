@@ -26,7 +26,7 @@ func TestValidateAdminMiddleware_ForbiddenForNonAdmin(t *testing.T) {
 	}))
 	h.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusForbidden, w.Code)
+	requireProblem(t, w, http.StatusForbidden, errCodeForbidden)
 }
 
 func TestValidateLiveSnapshotMiddleware_ForbiddenForNormalUserWithoutLiveCamera(t *testing.T) {
@@ -42,7 +42,7 @@ func TestValidateLiveSnapshotMiddleware_ForbiddenForNormalUserWithoutLiveCamera(
 	}))
 	h.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusForbidden, w.Code)
+	requireProblem(t, w, http.StatusForbidden, errCodeForbidden)
 }
 
 func TestValidateLiveSnapshotMiddleware_AllowsNormalUserWithLiveCamera(t *testing.T) {
@@ -80,7 +80,7 @@ func TestLimitRequestBodyMiddleware_ExemptsGnssUploadPath(t *testing.T) {
 
 	// Normal route is capped at maxRequestBodyBytes (1 MiB).
 	w1 := httptest.NewRecorder()
-	h.ServeHTTP(w1, httptest.NewRequest(http.MethodPost, "/editStation", bytes.NewReader(bigPayload)))
+	h.ServeHTTP(w1, httptest.NewRequest(http.MethodPost, "/stations", bytes.NewReader(bigPayload)))
 	require.Equal(t, http.StatusRequestEntityTooLarge, w1.Code)
 
 	// GNSS file upload path bypasses the 1 MiB cap (handler enforces max_file_mb).

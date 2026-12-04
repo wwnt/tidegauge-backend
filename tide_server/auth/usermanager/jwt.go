@@ -1,6 +1,8 @@
 package usermanager
 
 import (
+	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,24 @@ type JwtManager struct {
 	issuer     string
 	// token TTL
 	expire time.Duration
+}
+
+// MinRecommendedSigningKeyBytes is the minimum HS256 secret length recommended by RFC 7518 §3.2.
+const MinRecommendedSigningKeyBytes = 32
+
+// ResolveSigningKey returns the JWT HMAC signing key from a configured secret string.
+// When configuredSecret is empty/whitespace, a 32-byte ephemeral random key is generated
+// and ephemeral is returned as true so the caller can warn operators that active sessions
+// will expire on server restart.
+func ResolveSigningKey(configuredSecret string) (key []byte, ephemeral bool, err error) {
+	if trimmed := strings.TrimSpace(configuredSecret); trimmed != "" {
+		return []byte(trimmed), false, nil
+	}
+	key = make([]byte, MinRecommendedSigningKeyBytes)
+	if _, err = rand.Read(key); err != nil {
+		return nil, true, err
+	}
+	return key, true, nil
 }
 
 // NewJwt creates a new JwtManager. signingKey must be a secret string.
@@ -52,15 +72,11 @@ func (j *JwtManager) CheckUserPwd(username, password string) bool {
 	return role >= auth.NormalUser
 }
 
-// Login reads username/password from form and returns a JSON token similar to Keycloak's JWT structure.
-func (j *JwtManager) Login(r *http.Request, w http.ResponseWriter) {
-	username := r.PostFormValue("username")
-	password := r.PostFormValue("password")
+// Authenticate verifies credentials and returns a signed JWT token payload.
+func (j *JwtManager) Authenticate(_ context.Context, username, password string) (auth.TokenResponse, error) {
 	if !j.CheckUserPwd(username, password) {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
+		return auth.TokenResponse{}, auth.ErrInvalidCredentials
 	}
-	// create token
 	now := time.Now()
 	exp := now.Add(j.expire)
 	claims := jwt.RegisteredClaims{
@@ -72,16 +88,32 @@ func (j *JwtManager) Login(r *http.Request, w http.ResponseWriter) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString(j.signingKey)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return auth.TokenResponse{}, err
 	}
-	// Return JSON compatible with gocloak.JWT fields used elsewhere (access_token etc.)
-	resp := map[string]any{
-		"access_token":       signed,
-		"token_type":         "Bearer",
-		"expires_in":         int(j.expire.Seconds()),
-		"refresh_expires_in": 0,
-		"refresh_token":      "",
+	return auth.TokenResponse{
+		AccessToken:      signed,
+		TokenType:        "Bearer",
+		ExpiresIn:        int(j.expire.Seconds()),
+		RefreshExpiresIn: 0,
+		RefreshToken:     "",
+	}, nil
+}
+
+// Revoke currently has no server-side JWT revocation state.
+func (j *JwtManager) Revoke(_ context.Context, _ string) error {
+	return nil
+}
+
+// Login reads username/password from form and returns a JSON token compatible with upstreamauth clients.
+func (j *JwtManager) Login(r *http.Request, w http.ResponseWriter) {
+	resp, err := j.Authenticate(r.Context(), r.PostFormValue("username"), r.PostFormValue("password"))
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)

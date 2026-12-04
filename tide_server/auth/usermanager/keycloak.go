@@ -51,22 +51,42 @@ func (k *Keycloak) CheckUserPwd(username, password string) bool {
 	return err == nil
 }
 
-func (k *Keycloak) Login(r *http.Request, w http.ResponseWriter) {
-	ctx := context.Background()
-	jwt, err := k.client.Login(ctx, k.clientId, k.clientSecret, k.realm, r.PostFormValue("username"), r.PostFormValue("password"))
-	if err == nil {
-		w.Header().Set("Content-Type", "application/json")
-		encoder := json.NewEncoder(w)
-		_ = encoder.Encode(jwt)
-	} else {
-		w.WriteHeader(http.StatusUnauthorized)
+func (k *Keycloak) Authenticate(ctx context.Context, username, password string) (auth.TokenResponse, error) {
+	if username == "" || password == "" {
+		return auth.TokenResponse{}, auth.ErrInvalidCredentials
 	}
+	jwt, err := k.client.Login(ctx, k.clientId, k.clientSecret, k.realm, username, password)
+	if err != nil {
+		return auth.TokenResponse{}, auth.ErrInvalidCredentials
+	}
+	return auth.TokenResponse{
+		AccessToken:      jwt.AccessToken,
+		TokenType:        jwt.TokenType,
+		ExpiresIn:        jwt.ExpiresIn,
+		RefreshToken:     jwt.RefreshToken,
+		RefreshExpiresIn: jwt.RefreshExpiresIn,
+	}, nil
+}
+
+func (k *Keycloak) Revoke(ctx context.Context, refreshToken string) error {
+	if refreshToken == "" {
+		return nil
+	}
+	return k.client.Logout(ctx, k.clientId, k.clientSecret, k.realm, refreshToken)
+}
+
+func (k *Keycloak) Login(r *http.Request, w http.ResponseWriter) {
+	resp, err := k.Authenticate(r.Context(), r.PostFormValue("username"), r.PostFormValue("password"))
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (k *Keycloak) Logout(r *http.Request, w http.ResponseWriter) {
-	ctx := context.Background()
-	err := k.client.Logout(ctx, k.clientId, k.clientSecret, k.realm, r.PostFormValue("refresh_token"))
-	if err == nil {
+	if err := k.Revoke(r.Context(), r.PostFormValue("refresh_token")); err == nil {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

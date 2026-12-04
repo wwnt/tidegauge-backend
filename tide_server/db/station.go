@@ -54,6 +54,15 @@ func GetStations() ([]Station, error) {
 	}, `select id, identifier, name, ip_addr, location, partner, cameras, status, status_changed_at, upstream from stations where deleted_at is null`)
 }
 
+func GetStationByID(id uuid.UUID) (Station, error) {
+	var s Station
+	err := TideDB.QueryRow(
+		`select id, identifier, name, ip_addr, location, partner, cameras, status, status_changed_at, upstream from stations where id=$1 and deleted_at is null`,
+		id,
+	).Scan(&s.Id, &s.Identifier, &s.Name, &s.IpAddr, &s.Location, &s.Partner, &s.Cameras, &s.Status, &s.StatusChangedAt, &s.Upstream)
+	return s, err
+}
+
 func EditStation(s *Station) (err error) {
 	tx, err := TideDB.Begin()
 	if err != nil {
@@ -79,7 +88,7 @@ func EditStation(s *Station) (err error) {
 		}
 	} else {
 		// update
-		if err = tx.QueryRow("select upstream from stations where id=$1", s.Id).Scan(&s.Upstream); err != nil {
+		if err = tx.QueryRow("select upstream from stations where id=$1 and deleted_at is null", s.Id).Scan(&s.Upstream); err != nil {
 			return err
 		}
 		if !s.Upstream {

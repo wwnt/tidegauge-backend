@@ -6,23 +6,24 @@ import (
 	"strings"
 )
 
-func GetSeaLevel() (any, error) {
+type SeaLevelPoint struct {
+	Name  string     `json:"name"`
+	Value [3]float64 `json:"value"`
+}
+
+func GetSeaLevel() ([]SeaLevelPoint, error) {
 	rows, err := TideDB.Query("select code, lat, lon, level from station_sea_level")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	type seaLevel struct {
-		Code  string     `json:"name"`
-		Value [3]float64 `json:"value"`
-	}
 	var (
-		s  seaLevel
-		ss []seaLevel
+		s  SeaLevelPoint
+		ss []SeaLevelPoint
 	)
 	for rows.Next() {
-		err = rows.Scan(&s.Code, &s.Value[1], &s.Value[0], &s.Value[2])
+		err = rows.Scan(&s.Name, &s.Value[1], &s.Value[0], &s.Value[2])
 		if err != nil {
 			return nil, err
 		}
@@ -33,7 +34,7 @@ func GetSeaLevel() (any, error) {
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	return ss, err
+	return ss, nil
 }
 
 type StationSeaLevel struct {
@@ -106,12 +107,13 @@ type Gloss struct {
 	PSMSLNumber *int    `json:"PSMSL number"`
 }
 
-func GetGlossData() (any, error) {
-	type glossData struct {
-		Gloss
-		GlossStation
-	}
-	return queryAll(TideDB, func(rows *sql.Rows, s *glossData) error {
+type GlossData struct {
+	Gloss
+	GlossStation
+}
+
+func GetGlossData() ([]GlossData, error) {
+	return queryAll(TideDB, func(rows *sql.Rows, s *GlossData) error {
 		return rows.Scan(&s.Id, &s.Name, &s.Country, &s.Latitude, &s.Longitude, &s.LatestPsmsl, &s.LatestPsmslRlr, &s.LatestBodc, &s.LatestSonel, &s.LatestJasl, &s.LatestUhslcFast, &s.LatestVliz, &s.IOCCode, &s.PSMSLNumber)
 	}, `SELECT id, name, sga.country, latitude, longitude, latest_psmsl, latest_psmsl_rlr, latest_bodc, latest_sonel, latest_jasl, latest_uhslc_fast, latest_vliz, ioc_code, psmsl_number
 FROM station_info_gloss_all sga left join station_info_gloss on sga.name = station_info_gloss.station`)
@@ -174,7 +176,7 @@ type SonelData struct {
 	StaLat  *float64 `json:"sta_lat"`
 }
 
-func GetSonelData() (any, error) {
+func GetSonelData() ([]SonelData, error) {
 	return queryAll(TideDB, func(rows *sql.Rows, d *SonelData) error {
 		return rows.Scan(&d.StaId, &d.StaName, &d.StaAcro, &d.StaType, &d.StaEtat, &d.StaPays, &d.StaLon, &d.StaLat)
 	}, `select sta_id, sta_name, sta_acro, sta_type, sta_etat, sta_pays, sta_lon, sta_lat from station_info_tide`)
@@ -192,7 +194,7 @@ type PsmslData struct {
 	Date        *string  `json:"Date"`
 }
 
-func GetPsmslData() (any, error) {
+func GetPsmslData() ([]PsmslData, error) {
 	return queryAll(TideDB, func(rows *sql.Rows, d *PsmslData) error {
 		return rows.Scan(&d.StationName, &d.Id, &d.Lat, &d.Lon, &d.GLOSSID, &d.Country, &d.Date, &d.Coastline, &d.Station)
 	}, `select station_name, id, lat, lon, gloss_id, country, date, coastline, station from station_info_psmsl`)

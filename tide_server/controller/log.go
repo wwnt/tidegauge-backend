@@ -23,13 +23,13 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if filter.Scope != "" && filter.Scope != "all" && filter.Scope != "station" && filter.Scope != "item" {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "scope must be one of all, station, or item")
 		return
 	}
 	if raw := q.Get("station_id"); raw != "" {
 		id, err := uuid.Parse(raw)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id")
 			return
 		}
 		filter.StationId = id
@@ -37,7 +37,7 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("start"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n < 0 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid start timestamp")
 			return
 		}
 		filter.Start = custype.UnixMs(n)
@@ -45,7 +45,7 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("end"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n < 0 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid end timestamp")
 			return
 		}
 		filter.End = custype.UnixMs(n)
@@ -53,13 +53,13 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("before"); raw != "" {
 		tsStr, seqStr, ok := strings.Cut(raw, ":")
 		if !ok {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid before cursor")
 			return
 		}
 		ts, err1 := strconv.ParseInt(tsStr, 10, 64)
 		seq, err2 := strconv.ParseInt(seqStr, 10, 64)
 		if err1 != nil || err2 != nil || seq <= 0 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid before cursor")
 			return
 		}
 		filter.BeforeChangedAt = custype.UnixMs(ts)
@@ -68,7 +68,7 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 || n > 100 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "limit must be between 1 and 100")
 			return
 		}
 		filter.Limit = n
@@ -77,17 +77,18 @@ func ListStatusEvents(w http.ResponseWriter, r *http.Request) {
 	page, err := db.QueryStatusEvents(filter)
 	if err != nil {
 		slog.Error("Failed to query status events", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query status events")
 		return
 	}
+	page.Items = nonNilSlice(page.Items)
 	writeJSON(w, http.StatusOK, page)
 }
 
 func ListStatusIntervals(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	stationId, err := uuid.Parse(q.Get("station_id"))
+	stationID, err := uuid.Parse(q.Get("station_id"))
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid station_id")
 		return
 	}
 	itemName := q.Get("item_name")
@@ -96,7 +97,7 @@ func ListStatusIntervals(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("start"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n < 0 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid start timestamp")
 			return
 		}
 		start = custype.UnixMs(n)
@@ -104,7 +105,7 @@ func ListStatusIntervals(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("end"); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n < 0 {
-			w.WriteHeader(http.StatusBadRequest)
+			writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid end timestamp")
 			return
 		}
 		end = custype.UnixMs(n)
@@ -113,57 +114,28 @@ func ListStatusIntervals(w http.ResponseWriter, r *http.Request) {
 	if requestRole(r) < auth.Admin {
 		username := requestUsername(r)
 		if itemName != "" {
-			if !authorization.CheckPermission(username, stationId, itemName) {
-				w.WriteHeader(http.StatusUnauthorized)
+			if !authorization.CheckPermission(username, stationID, itemName) {
+				writeProblem(w, http.StatusForbidden, errCodeForbidden, "no permission to access this item")
 				return
 			}
 		} else {
 			perms, err := authorization.GetPermissions(username)
 			if err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
+				writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to check permissions")
 				return
 			}
-			if len(perms[stationId]) == 0 {
-				w.WriteHeader(http.StatusUnauthorized)
+			if len(perms[stationID]) == 0 {
+				writeProblem(w, http.StatusForbidden, errCodeForbidden, "no permission to access this station")
 				return
 			}
 		}
 	}
 
-	intervals, err := db.QueryStatusIntervals(stationId, itemName, start, end)
+	intervals, err := db.QueryStatusIntervals(stationID, itemName, start, end)
 	if err != nil {
-		slog.Error("Failed to query status intervals", "station_id", stationId, "item_name", itemName, "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
+		slog.Error("Failed to query status intervals", "station_id", stationID, "item_name", itemName, "error", err)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to query status intervals")
 		return
 	}
-	writeJSON(w, http.StatusOK, intervals)
-}
-
-func ListItemStatusLogs(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	pageNum := uint(1)
-	if raw := q.Get("page_num"); raw != "" {
-		n, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil || n < 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		pageNum = uint(n)
-	}
-	pageSize := uint(20)
-	if raw := q.Get("page_size"); raw != "" {
-		n, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil || n < 1 || n > 100 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		pageSize = uint(n)
-	}
-
-	ds, err := db.PagedItemStatusLogs(pageNum, pageSize)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, http.StatusOK, ds)
+	writeJSON(w, http.StatusOK, nonNilSlice(intervals))
 }

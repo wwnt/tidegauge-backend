@@ -90,6 +90,15 @@ func GetDeviceRecords() ([]DeviceRecord, error) {
 where station_id in (select id from stations where deleted_at is null)`)
 }
 
+func IsUpstreamDeviceRecord(id uuid.UUID) (bool, error) {
+	var upstream bool
+	err := TideDB.QueryRow(
+		`select s.upstream from device_record dr join stations s on s.id = dr.station_id where dr.id = $1 and s.deleted_at is null`,
+		id,
+	).Scan(&upstream)
+	return upstream, err
+}
+
 func EditDeviceRecord(dr *DeviceRecord) (err error) {
 	if dr.Id == uuid.Nil {
 		if dr.Id, err = uuid.NewUUID(); err != nil {
@@ -102,7 +111,10 @@ func EditDeviceRecord(dr *DeviceRecord) (err error) {
 			dr.Id, dr.StationId, dr.DeviceName, dr.Record, dr.CreatedAt)
 	} else {
 		dr.UpdatedAt = custype.ToUnixMs(time.Now())
-		err = TideDB.QueryRow("update device_record set record=$2, updated_at=$3, version=version+1 where id=$1 returning version", dr.Id, dr.Record, dr.UpdatedAt).Scan(&dr.Version)
+		err = TideDB.QueryRow(
+			"update device_record set record=$2, updated_at=$3, version=version+1 where id=$1 returning station_id, device_name, created_at, version",
+			dr.Id, dr.Record, dr.UpdatedAt,
+		).Scan(&dr.StationId, &dr.DeviceName, &dr.CreatedAt, &dr.Version)
 	}
 	return err
 }

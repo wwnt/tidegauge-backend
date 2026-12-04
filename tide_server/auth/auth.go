@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"errors"
-	"github.com/google/uuid"
 	"net/http"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -15,9 +17,9 @@ const (
 
 type (
 	UserBaseInfo struct {
-		Username string `json:"username" binding:"lowercase"`
+		Username string `json:"username"`
 		Password string `json:"password,omitempty"`
-		Email    string `json:"email" binding:"omitempty,email"`
+		Email    string `json:"email"`
 	}
 	UserAuthority struct {
 		Role       int  `json:"role"`
@@ -27,17 +29,29 @@ type (
 		UserBaseInfo
 		UserAuthority
 	}
+	TokenResponse struct {
+		AccessToken      string `json:"access_token"`
+		TokenType        string `json:"token_type"`
+		ExpiresIn        int    `json:"expires_in"`
+		RefreshToken     string `json:"refresh_token,omitempty"`
+		RefreshExpiresIn int    `json:"refresh_expires_in,omitempty"`
+	}
 )
 
 var (
-	ErrUserEmpty     = errors.New("the username or password is empty")
-	ErrUserNotFound  = errors.New("user not found")
-	ErrUserDuplicate = errors.New("user duplicate")
+	ErrUserEmpty          = errors.New("the username or password is empty")
+	ErrUserNotFound       = errors.New("user not found")
+	ErrUserDuplicate      = errors.New("user duplicate")
+	ErrInvalidCredentials = errors.New("invalid username or password")
 )
 
 // UserManager is the interface that can manage users.
 type UserManager interface {
 	CheckUserPwd(username, password string) bool
+
+	Authenticate(ctx context.Context, username, password string) (TokenResponse, error)
+
+	Revoke(ctx context.Context, refreshToken string) error
 
 	Login(r *http.Request, w http.ResponseWriter)
 
