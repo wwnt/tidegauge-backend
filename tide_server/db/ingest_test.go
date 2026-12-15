@@ -11,6 +11,9 @@ import (
 )
 
 func (s *dbSuite) TestIngestIdempotencyAndMonotonicStatus() {
+	startDataSeq, startStatusSeq, err := LatestFeedSeqs()
+	s.Require().NoError(err)
+
 	clientLogID := uuid.New()
 	res, err := Ingest(
 		[]IngestPoint{
@@ -31,11 +34,37 @@ func (s *dbSuite) TestIngestIdempotencyAndMonotonicStatus() {
 	s.Require().NoError(err)
 	s.Len(res.DataPoints, 2)
 	s.Len(res.StatusEvents, 2)
+	s.Len(res.AppliedStatuses, 1)
+	s.Equal(common.Normal, res.AppliedStatuses[0].Status)
+	s.EqualValues(2000, res.AppliedStatuses[0].ChangedAt.UnixMilli())
+	s.Greater(res.AppliedStatuses[0].Seq, int64(0))
 
 	gotItem, err := GetItemByID(item1.Id)
 	s.Require().NoError(err)
 	s.Equal(common.Normal, gotItem.Status)
 	s.EqualValues(2000, gotItem.StatusChangedAt)
+
+	// Subsequent backfill of an older status event persists into status_events history
+	// without advancing items.status or emitting a stale AppliedStatuses entry.
+	staleRes, err := Ingest(nil, []IngestStatusEvent{
+		{StationID: station1.Id, ItemName: item1.Name, ChangedAt: time.UnixMilli(1800), Status: common.Abnormal, Detail: "backfill"},
+	}, nil, nil)
+	s.Require().NoError(err)
+	s.Len(staleRes.StatusEvents, 1)
+	s.Empty(staleRes.AppliedStatuses)
+
+	gotItem, err = GetItemByID(item1.Id)
+	s.Require().NoError(err)
+	s.Equal(common.Normal, gotItem.Status)
+	s.EqualValues(2000, gotItem.StatusChangedAt)
+
+	// Verify QueryRelayFeed reports DataHasMore and StatusHasMore independently.
+	// This test inserted 2 data points and 3 status events after start*Seq; with limit=2,
+	// dataHasMore=false and statusHasMore=true.
+	_, _, dataHasMore, _, _, statusHasMore, err := QueryRelayFeed("tgm-admin", true, startDataSeq, startStatusSeq, 2, 0)
+	s.Require().NoError(err)
+	s.False(dataHasMore)
+	s.True(statusHasMore)
 
 	storedLogID, dSeq, sSeq, err := GetStationCursor(station1.Id)
 	s.Require().NoError(err)
@@ -96,7 +125,7 @@ func (s *dbSuite) TestIngestConcurrentCursorNeverSkipsRows() {
 	}()
 
 	for {
-		cols, nextData, _, nextStatus, hasMore, qErr := QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 25, 0)
+		cols, nextData, dataHasMore, _, nextStatus, statusHasMore, qErr := QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 25, 0)
 		s.Require().NoError(qErr)
 		for _, c := range cols {
 			for _, ts := range c.Timestamps {
@@ -105,12 +134,12 @@ func (s *dbSuite) TestIngestConcurrentCursorNeverSkipsRows() {
 		}
 		dataCursor = nextData
 		statusCursor = nextStatus
-		if hasMore || nextData > dataCursor {
+		if dataHasMore || statusHasMore || nextData > dataCursor {
 			continue
 		}
 		if writersDone.Load() {
 			// One final drain poll after all writers completed.
-			cols, nextData, _, _, _, qErr = QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 500, 0)
+			cols, nextData, _, _, _, _, qErr = QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 500, 0)
 			s.Require().NoError(qErr)
 			for _, c := range cols {
 				for _, ts := range c.Timestamps {

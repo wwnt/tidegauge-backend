@@ -217,9 +217,14 @@ func TestRelayConfigAndFeedEndToEnd(t *testing.T) {
 }
 
 type fakeDownstreamNotifier struct {
-	mu          sync.Mutex
-	availCalls  int
-	ingestCount int
+	mu                sync.Mutex
+	availCalls        int
+	ingestCount       int
+	liveApplied       []db.InsertedStatusEvent
+	liveDataCount     int
+	backfillDataCount int
+	catchupDoneCalls  int
+	catchupApplied    []db.InsertedStatusEvent
 }
 
 func (n *fakeDownstreamNotifier) OnConfigChanged(_ common.UUIDStringsMap) {
@@ -228,9 +233,24 @@ func (n *fakeDownstreamNotifier) OnConfigChanged(_ common.UUIDStringsMap) {
 	n.mu.Unlock()
 }
 
-func (n *fakeDownstreamNotifier) OnIngest(res db.IngestResult, _ map[uuid.UUID]string) {
+func (n *fakeDownstreamNotifier) OnIngest(res db.IngestResult, _ map[uuid.UUID]string, hints relay.IngestHints) {
 	n.mu.Lock()
 	n.ingestCount += len(res.DataPoints) + len(res.StatusEvents)
+	if hints.DataBackfill {
+		n.backfillDataCount += len(res.DataPoints)
+	} else {
+		n.liveDataCount += len(res.DataPoints)
+	}
+	if !hints.StatusBackfill {
+		n.liveApplied = append(n.liveApplied, res.AppliedStatuses...)
+	}
+	n.mu.Unlock()
+}
+
+func (n *fakeDownstreamNotifier) OnStatusCatchupDone(applied []db.InsertedStatusEvent, _ map[uuid.UUID]string) {
+	n.mu.Lock()
+	n.catchupDoneCalls++
+	n.catchupApplied = append(n.catchupApplied, applied...)
 	n.mu.Unlock()
 }
 
@@ -277,12 +297,17 @@ func TestRelayDownstreamSyncAnd404Fallback(t *testing.T) {
 	})
 	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
-			LogID:         upstreamLogID,
-			ConfigVersion: 1,
-			Stations: []db.StationFullInfo{{
-				Station: db.Station{Id: stID, Identifier: "up_st", Name: "Upstream St", Cameras: json.RawMessage(`["cam"]`), Status: common.Normal, StatusChangedAt: 1000},
-				Devices: []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
-				Items:   []db.Item{{StationId: stID, Name: "water_level", Type: "water_level", DeviceName: "d1"}},
+			LogID:           upstreamLogID,
+			ConfigVersion:   1,
+			LatestDataSeq:   10,
+			LatestStatusSeq: 1,
+			Stations: []relay.ConfigStation{{
+				Id:         stID,
+				Identifier: "up_st",
+				Name:       "Upstream St",
+				Cameras:    json.RawMessage(`["cam"]`),
+				Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+				Items:      []relay.ConfigItem{{StationId: stID, Name: "water_level", Type: "water_level", DeviceName: "d1"}},
 			}},
 			Available: common.UUIDStringsMap{stID: {"water_level"}},
 		})
@@ -354,4 +379,313 @@ func TestRelayDownstreamSyncAnd404Fallback(t *testing.T) {
 	require.Equal(t, upstreamLogID, storedLogID)
 	require.EqualValues(t, 10, dCur)
 	require.EqualValues(t, 1, sCur)
+}
+
+// Reproduces a multi-page reconnect-after-outage catch-up followed by a live event:
+//   - /relay/config returns pure metadata + watermarks (LatestDataSeq=102, LatestStatusSeq=13).
+//   - Feed page 1 (StatusHasMore=true, DataHasMore=true): backfills Disconnected@1000 + data point 1.
+//   - Feed page 2 (StatusHasMore=false, DataHasMore=true): backfills Normal@2000 + Abnormal@2500 + data point 2.
+//     Status catch-up completes on page 2 while data still has more pages -> OnStatusCatchupDone fires once
+//     with coalesced final states (Normal@2000, Abnormal@2500) and ZERO live Disconnected broadcasts.
+//   - Feed page 3 (StatusHasMore=false, DataHasMore=false): finishes data catch-up AND delivers a live
+//     station Disconnected@3000 while DataBackfill is still true -> live status broadcasts immediately!
+func TestRelayReconnectMultiPageCatchupAndLiveTransition(t *testing.T) {
+	resetRelayTestDB(t)
+
+	up := db.Upstream{Username: "u", Password: "p", Url: "http://127.0.0.1:1"}
+	require.NoError(t, db.EditUpstream(&up))
+
+	upstreamLogID := uuid.New()
+	stID := uuid.New()
+
+	// Pre-seed cursor to simulate a downstream reconnecting after a prolonged outage.
+	require.NoError(t, db.SetUpstreamCursor(up.Id, upstreamLogID, 100, 10))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	notifier := &fakeDownstreamNotifier{}
+	editLock := &sync.Mutex{}
+
+	muxUp := http.NewServeMux()
+	muxUp.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   2,
+			LatestDataSeq:   103,
+			LatestStatusSeq: 12,
+			Stations: []relay.ConfigStation{{
+				Id:         stID,
+				Identifier: "station1",
+				Name:       "Santa Maria - 001",
+				Cameras:    json.RawMessage(`[]`),
+				Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+				Items: []relay.ConfigItem{{
+					StationId:  stID,
+					Name:       "water_conductivity",
+					Type:       "conductivity",
+					DeviceName: "d1",
+				}},
+			}},
+			Available: common.UUIDStringsMap{stID: {"water_conductivity"}},
+		})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		dataAfter, _ := strconv.ParseInt(r.URL.Query().Get("data_after"), 10, 64)
+		statusAfter, _ := strconv.ParseInt(r.URL.Query().Get("status_after"), 10, 64)
+		switch {
+		case statusAfter == 10:
+			// Page 1: both data and status still have more pages.
+			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   101,
+				NextStatusSeq: 11,
+				DataHasMore:   true,
+				StatusHasMore: true,
+				Columns: []syncwire.DataColumn{{
+					StationID:  stID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{1000},
+					Values:     []float64{50.1},
+				}},
+				StatusEvents: []syncwire.StatusEvent{
+					{StationID: stID, ItemName: "", ChangedAt: 1000, Status: common.Disconnected, Detail: "isp rotate"},
+					{StationID: stID, ItemName: "water_conductivity", ChangedAt: 1500, Status: common.Normal},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(b)
+		case statusAfter == 11:
+			// Page 2: status catch-up finishes while data catch-up still continues.
+			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   102,
+				NextStatusSeq: 12,
+				DataHasMore:   true,
+				StatusHasMore: false,
+				Columns: []syncwire.DataColumn{{
+					StationID:  stID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{2000},
+					Values:     []float64{50.2},
+				}},
+				StatusEvents: []syncwire.StatusEvent{
+					{StationID: stID, ItemName: "", ChangedAt: 2000, Status: common.Normal, Detail: "reconnected"},
+					{StationID: stID, ItemName: "water_conductivity", ChangedAt: 2500, Status: common.Abnormal, Detail: "out of range"},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(b)
+		case dataAfter == 102:
+			// Page 3: final data backfill page + a real-time status transition arriving concurrently.
+			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   103,
+				NextStatusSeq: 13,
+				DataHasMore:   false,
+				StatusHasMore: false,
+				Columns: []syncwire.DataColumn{{
+					StationID:  stID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{3000},
+					Values:     []float64{50.3},
+				}},
+				StatusEvents: []syncwire.StatusEvent{
+					{StationID: stID, ItemName: "water_conductivity", ChangedAt: 3000, Status: common.Normal, Detail: "recovered"},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(b)
+		case dataAfter == 103:
+			// Page 4: live point after data catch-up finished.
+			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   104,
+				NextStatusSeq: 13,
+				DataHasMore:   false,
+				StatusHasMore: false,
+				Columns: []syncwire.DataColumn{{
+					StationID:  stID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{4000},
+					Values:     []float64{50.4},
+				}},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(b)
+		default:
+			require.Equal(t, int64(104), dataAfter)
+			require.Equal(t, int64(13), statusAfter)
+			cancel()
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 2, NextDataSeq: 104, NextStatusSeq: 13,
+			})
+			_, _ = w.Write(b)
+		}
+	})
+
+	srvUp := httptest.NewServer(muxUp)
+	defer srvUp.Close()
+
+	authUp, err := upstreamauth.NewClient(upstreamauth.Config{
+		BaseURL: srvUp.URL, Username: "u", Password: "p", LoginPath: "/login", LoginTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	err = relay.RunDownstreamSync(ctx, relay.DownstreamConfig{
+		UpstreamID:  up.Id,
+		BaseURL:     srvUp.URL,
+		AuthClient:  authUp,
+		EditLock:    editLock,
+		Notifier:    notifier,
+		FeedWaitSec: 1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// 1. Multi-page status catch-up must NOT emit intermediate Disconnected@1000 as live;
+	//    instead OnStatusCatchupDone fires once with the coalesced final states (Normal@2000, Abnormal@2500).
+	require.Equal(t, 1, notifier.catchupDoneCalls)
+	require.Len(t, notifier.catchupApplied, 2)
+	require.Equal(t, "", notifier.catchupApplied[0].ItemName)
+	require.Equal(t, common.Normal, notifier.catchupApplied[0].Status)
+	require.EqualValues(t, 2000, notifier.catchupApplied[0].ChangedAt.UnixMilli())
+	require.Equal(t, "water_conductivity", notifier.catchupApplied[1].ItemName)
+	require.Equal(t, common.Abnormal, notifier.catchupApplied[1].Status)
+	require.EqualValues(t, 2500, notifier.catchupApplied[1].ChangedAt.UnixMilli())
+
+	// 2. Once status catch-up finished on page 2, the live status transition on page 3 broadcasts immediately
+	//    even while data catch-up was still on its final page.
+	require.Len(t, notifier.liveApplied, 1)
+	require.Equal(t, "water_conductivity", notifier.liveApplied[0].ItemName)
+	require.Equal(t, common.Normal, notifier.liveApplied[0].Status)
+	require.EqualValues(t, 3000, notifier.liveApplied[0].ChangedAt.UnixMilli())
+
+	// 3. Pages 1-3 data points were classified as backfill (3 pts); page 4 was classified as live (1 pt).
+	require.Equal(t, 3, notifier.backfillDataCount)
+	require.Equal(t, 1, notifier.liveDataCount)
+
+	// 4. status_events history must contain the complete backfilled timeline in clean seq order with detail intact.
+	page, err := db.QueryStatusEvents(db.StatusEventFilter{
+		StationId: stID,
+		Scope:     "station",
+		IsAdmin:   true,
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 2)
+	require.Equal(t, common.Normal, page.Items[0].Status)
+	require.Equal(t, "reconnected", page.Items[0].Detail)
+	require.Equal(t, common.Disconnected, page.Items[1].Status)
+	require.Equal(t, "isp rotate", page.Items[1].Detail)
+	require.Greater(t, page.Items[0].Seq, page.Items[1].Seq, "Normal@2000 seq must follow Disconnected@1000 seq")
+
+	// 5. Current station state in DB is Normal@2000.
+	st, err := db.GetStationByID(stID)
+	require.NoError(t, err)
+	require.Equal(t, common.Normal, st.Status)
+	require.EqualValues(t, 2000, st.StatusChangedAt)
+}
+
+// Verifies that a brand-new downstream (no stored cursor, BackfillFromZero=false) skips historical
+// item_data by starting data_cursor at LatestDataSeq, while starting status_cursor at 0 so it
+// reconstructs current station/item statuses and history purely from /relay/feed.
+func TestRelayColdStartDecouplesDataAndStatusCursors(t *testing.T) {
+	resetRelayTestDB(t)
+
+	up := db.Upstream{Username: "u", Password: "p", Url: "http://127.0.0.1:1"}
+	require.NoError(t, db.EditUpstream(&up))
+
+	upstreamLogID := uuid.New()
+	stID := uuid.New()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	notifier := &fakeDownstreamNotifier{}
+	editLock := &sync.Mutex{}
+
+	muxUp := http.NewServeMux()
+	muxUp.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   1,
+			LatestDataSeq:   999999,
+			LatestStatusSeq: 50,
+			Stations: []relay.ConfigStation{{
+				Id:         stID,
+				Identifier: "cold_st",
+				Name:       "Cold Start Station",
+				Cameras:    json.RawMessage(`[]`),
+				Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+				Items:      []relay.ConfigItem{{StationId: stID, Name: "water_level", Type: "water_level", DeviceName: "d1"}},
+			}},
+			Available: common.UUIDStringsMap{stID: {"water_level"}},
+		})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		dataAfter, _ := strconv.ParseInt(r.URL.Query().Get("data_after"), 10, 64)
+		statusAfter, _ := strconv.ParseInt(r.URL.Query().Get("status_after"), 10, 64)
+		require.EqualValues(t, 999999, dataAfter, "cold start must skip historical item_data")
+		if statusAfter == 0 {
+			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 1,
+				NextDataSeq:   999999,
+				NextStatusSeq: 50,
+				DataHasMore:   false,
+				StatusHasMore: false,
+				StatusEvents: []syncwire.StatusEvent{
+					{StationID: stID, ItemName: "", ChangedAt: 1000, Status: common.Normal},
+					{StationID: stID, ItemName: "water_level", ChangedAt: 1000, Status: common.Normal},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(b)
+			return
+		}
+		require.EqualValues(t, 50, statusAfter)
+		cancel()
+		b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+			LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 999999, NextStatusSeq: 50,
+		})
+		_, _ = w.Write(b)
+	})
+
+	srvUp := httptest.NewServer(muxUp)
+	defer srvUp.Close()
+
+	authUp, err := upstreamauth.NewClient(upstreamauth.Config{
+		BaseURL: srvUp.URL, Username: "u", Password: "p", LoginPath: "/login", LoginTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	err = relay.RunDownstreamSync(ctx, relay.DownstreamConfig{
+		UpstreamID:       up.Id,
+		BaseURL:          srvUp.URL,
+		AuthClient:       authUp,
+		EditLock:         editLock,
+		Notifier:         notifier,
+		BackfillFromZero: false,
+		FeedWaitSec:      1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Cold-start status replay is classified as catch-up (no toast flood), emitting 1 catch-up done.
+	require.Empty(t, notifier.liveApplied)
+	require.Equal(t, 1, notifier.catchupDoneCalls)
+	require.Len(t, notifier.catchupApplied, 2)
+
+	st, err := db.GetStationByID(stID)
+	require.NoError(t, err)
+	require.Equal(t, common.Normal, st.Status)
+	require.EqualValues(t, 1000, st.StatusChangedAt)
 }

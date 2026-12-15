@@ -28,7 +28,7 @@ Related Docs: [Documentation index](../README.md), [tide_server guide](../../tid
 
 ## 二、代码组织
 
-- `internal/syncwire`：HTTP Upgrade 辅助、`[kind:1][len:4BE][payload]` 帧封装、紧凑二进制按列编解码（varint 时间差值 + 小端 `float64` + 状态事件）。
+- `internal/syncwire`：HTTP Upgrade 辅助、`[kind:1][len:4BE][payload]` 帧封装、紧凑二进制按列编解码（codec v2，携带独立的 `DataHasMore` / `StatusHasMore` 位标志以显式区分补传与实时）。
 - `tide_client/db/store.go`：SQLite 四表初始化、`RecordRound` 单事务采样落盘、`ReadNextBatch`、`ReconcileSyncState`、`SaveAck`、`CleanOutdated`。
 - `tide_client/controller/sync_client.go`：统一单循环上传（无独立补传/实时分叉、无 `ingestMu`、无本地 `pubsub`）与反向摄像头抓拍子流。
 - `tide_server/syncstation/server.go`：`POST /sync/station` 接入服务、游标对账、批次入库与按需摄像头抓拍。
@@ -56,7 +56,7 @@ Client (tide_client)                 Server (tide_server)
   │──── FrameCameraResp ──────────────>│  返回 JPEG 或错误消息
 ```
 
-- **单循环统一实时与补传**：`sync_client.go` 持续按 `sync_state` 已确认游标读取最多 500 行 `item_data` 与 `status_events` 并等待 16 字节 `FramePushAck`；队列清空后阻塞等待 `notify` 信号，新采样落库即唤醒发送。
+- **单循环统一实时与补传**：`sync_client.go` 持续按 `sync_state` 已确认游标读取最多 500 行 `item_data` 与 `status_events`（通过 `limit+1` 精确标记 `DataHasMore` / `StatusHasMore`）并等待 16 字节 `FramePushAck`；队列清空后阻塞等待 `notify` 信号，新采样落库即唤醒发送。服务端据此在补传期间静默落盘不刷屏，状态补传结束后向浏览器下发一次 `Resync`。
 - **重建与回滚自愈**：`client_log_id` 或 `server_log_id` 不一致时自动重传保留期内数据；同代服务回滚时站点游标自动 `min()` 回退；`CleanOutdated` 仅删除 `seq <= acked_*_seq` 的过期行。
 - **断线检测与半开接管**：站点连上与断开均通过 `db.Ingest` 写入 `status_events`（`item_name=''`）并推送 `/ws/global`。当弱网重连的新连接到达而旧会话尚未心跳超时时，服务端主动关闭旧会话并无缝接管，避免误写 `Disconnected` 抖动。
 
@@ -66,10 +66,11 @@ Client (tide_client)                 Server (tide_server)
 
 下游以配置的账号登录上游 `/login` 获取 Bearer token 后，执行：
 
-1. `GET /relay/config`：获取全量配置快照（`log_id`, `config_version`, `latest_data_seq`, `latest_status_seq`, `stations`, `device_records`, `available`），按调用者账号权限过滤。首次接入从 `(latest_data_seq, latest_status_seq)` 起同步；若上游 `log_id` 变化（重建）则归零重拉。
-2. `GET /relay/feed?data_after=D&status_after=S&cfg_ver=V&wait=30&limit=1000`：长轮询获取自游标以来的增量二进制按列读数与状态事件，严格遵守权限表及上游 `tide.data_delay_sec` 延迟屏障；当响应中 `config_version` 变化时，下游立即重新拉取 `/relay/config`。
+1. `GET /relay/config`：纯配置元数据与游标水位快照（`log_id`, `config_version`, `latest_data_seq`, `latest_status_seq`, `stations`, `device_records`, `available`），按调用者账号权限过滤，**不携带运行时 `status` / `status_changed_at`**（严格 CQRS）。新下游首次接入时 `data_cursor` 默认跳过历史（从 `latest_data_seq` 起），`status_cursor` 固定从 `0` 起由 `/relay/feed` 完整重建当前状态与状态时间轴；若上游 `log_id` 变化（重建）则双游标归零重拉。
+2. `GET /relay/feed?data_after=D&status_after=S&cfg_ver=V&wait=30&limit=1000`：长轮询获取自游标以来的增量二进制按列读数与状态事件（携带独立的 `DataHasMore` / `StatusHasMore` 标志），严格遵守权限表及上游 `tide.data_delay_sec` 延迟屏障；当响应中 `config_version` 变化时，下游立即重新拉取 `/relay/config`。
 3. **多级与冗余拓扑**：
    - 所有写入（站点推送、下游拉取、v1 兼容接入）均经 `db.Ingest` 在事务开头获取 `pg_advisory_xact_lock`，确保 `seq` 分配顺序与提交顺序一致，并发下中继游标零漏行。
+   - **历史落盘与实时推送分离（显式 Catch-up / Live 模式）**：`db.Ingest` 将新写入的历史行（`StatusEvents`，用于唤醒下游中继 `feedNotifier` 与区间统计）与实际单调推进了 `stations`/`items` 当前状态的终态（`AppliedStatuses`，每个 `(station_id, item_name)` 至多一条）分离。数据与状态补传期间（`cursor < latest_seq` 或 `DataHasMore` / `StatusHasMore` 为真）静默落盘不触发实时 WebSocket 推送；一旦 `StatusHasMore` 归零（状态追平，无需等待海量历史数据追平），立即向 `/ws/global` 广播单帧 `{"type": "Resync"}` 触发前端全量静默对账，随后实时状态与读数即刻恢复逐条推送。
    - 多台下游各自保存自己的 `data_cursor` / `status_cursor`，互不干扰；两台上游或互为上游时靠自然主键幂等去重与 `stations.upstream=false` 本地站保护防环。
 4. **平滑过渡**：升级期间若下游连接尚未升级的旧上游，`GET /relay/config` 返回 `404` 时会自动回退到旧 v1 `/sync`；服务端亦暂时保留旧 v1 站点接入（`tide.listen`）与 `POST /sync`，并将数据统一写入新表。
 

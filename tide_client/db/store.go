@@ -236,11 +236,12 @@ func ReadNextBatch(afterDataSeq, afterStatusSeq int64, limit int) (syncwire.Batc
 		  join items i on i.id = d.item_id
 		 where d.seq > ?
 		 order by d.seq asc
-		 limit ?`, afterDataSeq, limit)
+		 limit ?`, afterDataSeq, limit+1)
 	if err != nil {
 		return syncwire.Batch{}, err
 	}
 	colIdx := make(map[string]int)
+	scannedData := 0
 	for dataRows.Next() {
 		var (
 			seq      int64
@@ -252,6 +253,11 @@ func ReadNextBatch(afterDataSeq, afterStatusSeq int64, limit int) (syncwire.Batc
 			_ = dataRows.Close()
 			return syncwire.Batch{}, err
 		}
+		if scannedData == limit {
+			batch.DataHasMore = true
+			break
+		}
+		scannedData++
 		batch.DataMaxSeq = seq
 		idx, ok := colIdx[itemName]
 		if !ok {
@@ -274,12 +280,13 @@ func ReadNextBatch(afterDataSeq, afterStatusSeq int64, limit int) (syncwire.Batc
 		  join items i on i.id = e.item_id
 		 where e.seq > ?
 		 order by e.seq asc
-		 limit ?`, afterStatusSeq, limit)
+		 limit ?`, afterStatusSeq, limit+1)
 	if err != nil {
 		return syncwire.Batch{}, err
 	}
 	defer func() { _ = statusRows.Close() }()
 
+	scannedStatus := 0
 	for statusRows.Next() {
 		var (
 			seq int64
@@ -288,6 +295,11 @@ func ReadNextBatch(afterDataSeq, afterStatusSeq int64, limit int) (syncwire.Batc
 		if err = statusRows.Scan(&seq, &ev.ItemName, &ev.ChangedAt, &ev.Status, &ev.Detail); err != nil {
 			return syncwire.Batch{}, err
 		}
+		if scannedStatus == limit {
+			batch.StatusHasMore = true
+			break
+		}
+		scannedStatus++
 		batch.StatusMaxSeq = seq
 		batch.StatusEvents = append(batch.StatusEvents, ev)
 	}

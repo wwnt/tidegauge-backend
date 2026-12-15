@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -30,11 +31,44 @@ const (
 // (e.g., an older upstream still running legacy v1 sync only).
 var ErrRelayUnsupported = errors.New("upstream does not support HTTP relay")
 
+// IngestHints classifies whether an ingested feed page is historical catch-up or live streaming.
+type IngestHints struct {
+	DataBackfill   bool
+	StatusBackfill bool
+}
+
 // DownstreamNotifier propagates relayed updates to local WebSocket subscribers,
 // downstream HTTP relay waiters, and legacy v1 subscribers.
 type DownstreamNotifier interface {
 	OnConfigChanged(available common.UUIDStringsMap)
-	OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string)
+	OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, hints IngestHints)
+	OnStatusCatchupDone(applied []db.InsertedStatusEvent, identifiers map[uuid.UUID]string)
+}
+
+type statusTargetKey struct {
+	stationID uuid.UUID
+	itemName  string
+}
+
+func sortedStatusEvents(m map[statusTargetKey]db.InsertedStatusEvent) []db.InsertedStatusEvent {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]statusTargetKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if a, b := keys[i].stationID.String(), keys[j].stationID.String(); a != b {
+			return a < b
+		}
+		return keys[i].itemName < keys[j].itemName
+	})
+	out := make([]db.InsertedStatusEvent, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m[k])
+	}
+	return out
 }
 
 // DownstreamConfig identifies one upstream relay link and its HTTP auth client.
@@ -95,6 +129,10 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 	}
 	activeLogID := snap.LogID
 	cfgVer := snap.ConfigVersion
+	dataCatchingUp := dataCursor < snap.LatestDataSeq
+	statusCatchingUp := statusCursor < snap.LatestStatusSeq
+	statusCatchupHadEvents := false
+	pendingStatuses := make(map[statusTargetKey]db.InsertedStatusEvent)
 
 	cfg.log().Info("Upstream HTTP relay connected",
 		"upstream_id", cfg.UpstreamID,
@@ -104,6 +142,8 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 		"stations", len(snap.Stations),
 		"data_cursor", dataCursor,
 		"status_cursor", statusCursor,
+		"data_catching_up", dataCatchingUp,
+		"status_catching_up", statusCatchingUp,
 	)
 
 	for {
@@ -138,11 +178,18 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 			cfgVer = snap.ConfigVersion
 			dataCursor = 0
 			statusCursor = 0
+			dataCatchingUp = snap.LatestDataSeq > 0
+			statusCatchingUp = snap.LatestStatusSeq > 0
+			statusCatchupHadEvents = false
+			clear(pendingStatuses)
 			if err = db.SetUpstreamCursor(cfg.UpstreamID, activeLogID, dataCursor, statusCursor); err != nil {
 				return err
 			}
 			continue
 		}
+
+		isDataBackfill := dataCatchingUp || feed.DataHasMore
+		isStatusBackfill := statusCatchingUp || feed.StatusHasMore
 
 		points := make([]db.IngestPoint, 0)
 		for _, col := range feed.Columns {
@@ -179,9 +226,30 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 			}
 			dataCursor = feed.NextDataSeq
 			statusCursor = feed.NextStatusSeq
-			if cfg.Notifier != nil {
-				cfg.Notifier.OnIngest(res, identifiers)
+			if isStatusBackfill {
+				if len(res.StatusEvents) > 0 || len(res.AppliedStatuses) > 0 {
+					statusCatchupHadEvents = true
+				}
+				for _, ev := range res.AppliedStatuses {
+					pendingStatuses[statusTargetKey{stationID: ev.StationID, itemName: ev.ItemName}] = ev
+				}
 			}
+			if cfg.Notifier != nil {
+				cfg.Notifier.OnIngest(res, identifiers, IngestHints{
+					DataBackfill:   isDataBackfill,
+					StatusBackfill: isStatusBackfill,
+				})
+			}
+		}
+
+		dataCatchingUp = feed.DataHasMore
+		statusCatchingUp = feed.StatusHasMore
+		if isStatusBackfill && !statusCatchingUp {
+			if statusCatchupHadEvents && cfg.Notifier != nil {
+				cfg.Notifier.OnStatusCatchupDone(sortedStatusEvents(pendingStatuses), identifiers)
+			}
+			statusCatchupHadEvents = false
+			clear(pendingStatuses)
 		}
 
 		if feed.ConfigVersion != cfgVer {
@@ -201,6 +269,10 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 				activeLogID = snap.LogID
 				dataCursor = 0
 				statusCursor = 0
+				dataCatchingUp = snap.LatestDataSeq > 0
+				statusCatchingUp = snap.LatestStatusSeq > 0
+				statusCatchupHadEvents = false
+				clear(pendingStatuses)
 				if err = db.SetUpstreamCursor(cfg.UpstreamID, activeLogID, dataCursor, statusCursor); err != nil {
 					return err
 				}
@@ -282,8 +354,10 @@ func reconcileUpstreamCursor(cfg DownstreamConfig, snap ConfigSnapshot) (dataCur
 	if !hasLogID {
 		if !cfg.BackfillFromZero {
 			dCursor = snap.LatestDataSeq
-			sCursor = snap.LatestStatusSeq
 		}
+		// Always start status_cursor at 0 so a brand-new downstream reconstructs current
+		// station/item statuses and status history purely from the ordered /relay/feed stream.
+		sCursor = 0
 		if err = db.SetUpstreamCursor(cfg.UpstreamID, snap.LogID, dCursor, sCursor); err != nil {
 			return 0, 0, err
 		}
@@ -330,47 +404,40 @@ func applyConfigSnapshot(cfg DownstreamConfig, snap ConfigSnapshot) (map[uuid.UU
 		return nil, err
 	}
 
-	var statusEvents []db.IngestStatusEvent
 	newStationIDs := make(map[uuid.UUID]struct{}, len(snap.Stations))
 	diffs := make(map[uuid.UUID]stationDiff, len(snap.Stations))
 
-	for _, stFull := range snap.Stations {
-		newStationIDs[stFull.Id] = struct{}{}
-		identifiers[stFull.Id] = stFull.Identifier
+	for _, stCfg := range snap.Stations {
+		newStationIDs[stCfg.Id] = struct{}{}
+		identifiers[stCfg.Id] = stCfg.Identifier
 
-		oldDevices, err := db.GetDevices(stFull.Id)
+		oldDevices, err := db.GetDevices(stCfg.Id)
 		if err != nil {
 			return nil, err
 		}
-		oldItems, err := db.GetItems(stFull.Id)
+		oldItems, err := db.GetItems(stCfg.Id)
 		if err != nil {
 			return nil, err
 		}
 
-		if n, err := db.SyncStation(cfg.UpstreamID, stFull.Station); err != nil {
+		if n, err := db.SyncStation(cfg.UpstreamID, db.Station{
+			Id:         stCfg.Id,
+			Identifier: stCfg.Identifier,
+			Name:       stCfg.Name,
+			Location:   stCfg.Location,
+		}); err != nil {
 			return nil, err
 		} else if n > 0 {
 			configChanged = true
 		}
-		if n, err := db.SyncStationCannotEdit(stFull.Id, stFull.Cameras); err != nil {
+		if n, err := db.SyncStationCannotEdit(stCfg.Id, stCfg.Cameras); err != nil {
 			return nil, err
 		} else if n > 0 {
 			configChanged = true
 		}
-		if stFull.Status != "" && stFull.StatusChangedAt > 0 {
-			// Apply status only to upstream stations without touching a matching local station (mutual-upstream safety).
-			if up, upErr := db.IsUpstreamStation(stFull.Id); upErr == nil && up {
-				statusEvents = append(statusEvents, db.IngestStatusEvent{
-					StationID: stFull.Id,
-					ItemName:  "",
-					ChangedAt: stFull.StatusChangedAt.ToTime(),
-					Status:    stFull.Status,
-				})
-			}
-		}
 
-		newDevices := make(map[string]struct{}, len(stFull.Devices))
-		for _, d := range stFull.Devices {
+		newDevices := make(map[string]struct{}, len(stCfg.Devices))
+		for _, d := range stCfg.Devices {
 			newDevices[d.Name] = struct{}{}
 			if n, err := db.SyncDevice(d); err != nil {
 				return nil, err
@@ -379,27 +446,22 @@ func applyConfigSnapshot(cfg DownstreamConfig, snap ConfigSnapshot) (map[uuid.UU
 			}
 		}
 
-		newItems := make(map[string]struct{}, len(stFull.Items))
-		for _, it := range stFull.Items {
+		newItems := make(map[string]struct{}, len(stCfg.Items))
+		for _, it := range stCfg.Items {
 			newItems[it.Name] = struct{}{}
-			if n, err := db.SyncItem(it); err != nil {
+			if n, err := db.SyncItem(db.Item{
+				StationId:  it.StationId,
+				Name:       it.Name,
+				Type:       it.Type,
+				DeviceName: it.DeviceName,
+			}); err != nil {
 				return nil, err
 			} else if n > 0 {
 				configChanged = true
 			}
-			if it.Status != "" && it.StatusChangedAt > 0 {
-				if up, upErr := db.IsUpstreamStation(stFull.Id); upErr == nil && up {
-					_, _ = db.TideDB.Exec(
-						`update items set status=$3, status_changed_at=$4
-						  where station_id=$1 and name=$2
-						    and (status_changed_at < $4 or (status_changed_at = $4 and status != $3))`,
-						stFull.Id, it.Name, it.Status, it.StatusChangedAt.ToTime(),
-					)
-				}
-			}
 		}
 
-		diffs[stFull.Id] = stationDiff{
+		diffs[stCfg.Id] = stationDiff{
 			oldDevices: oldDevices,
 			oldItems:   oldItems,
 			newDevices: newDevices,
@@ -474,14 +536,6 @@ func applyConfigSnapshot(cfg DownstreamConfig, snap ConfigSnapshot) (map[uuid.UU
 		}
 	}
 
-	var statusRes db.IngestResult
-	if len(statusEvents) > 0 {
-		statusRes, err = db.Ingest(nil, statusEvents, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	if configChanged {
 		if _, err = db.BumpConfigVersion(); err != nil {
 			return nil, err
@@ -492,9 +546,6 @@ func applyConfigSnapshot(cfg DownstreamConfig, snap ConfigSnapshot) (map[uuid.UU
 			cfg.Notifier.OnConfigChanged(snap.Available)
 		} else if configChanged {
 			cfg.Notifier.OnConfigChanged(nil)
-		}
-		if len(statusRes.StatusEvents) > 0 {
-			cfg.Notifier.OnIngest(statusRes, identifiers)
 		}
 	}
 	return identifiers, nil

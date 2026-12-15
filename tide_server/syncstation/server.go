@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,34 @@ type InfoSyncer interface {
 	SyncStationInfo(stationID uuid.UUID, info common.StationInfoStruct) error
 }
 
+// IngestHints describes whether an ingested batch should be delayed for downstream v1
+// subscribers or suppressed from live broadcasts as historical catch-up.
+type IngestHints struct {
+	Delayed        bool
+	DataBackfill   bool
+	StatusBackfill bool
+}
+
 // Notifier broadcasts newly committed points and status transitions to browsers / v1 relay / feed waiters.
 type Notifier interface {
-	OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, delayed bool)
+	OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, hints IngestHints)
+	OnStatusCatchupDone(applied []db.InsertedStatusEvent, identifiers map[uuid.UUID]string)
+}
+
+func sortedItemStatuses(m map[string]db.InsertedStatusEvent) []db.InsertedStatusEvent {
+	if len(m) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]db.InsertedStatusEvent, 0, len(names))
+	for _, k := range names {
+		out = append(out, m[k])
+	}
+	return out
 }
 
 type stationConn struct {
@@ -274,7 +300,23 @@ func (s *Server) handleSession(
 	}
 
 	identifiers := map[uuid.UUID]string{stationID: hello.Identifier}
+	var (
+		dataCatchingUp         bool
+		statusCatchingUp       bool
+		statusCatchupHadEvents bool
+		pendingStatuses        = make(map[string]db.InsertedStatusEvent)
+	)
+	flushStatusCatchup := func() {
+		if statusCatchupHadEvents {
+			s.Notifier.OnStatusCatchupDone(sortedItemStatuses(pendingStatuses), identifiers)
+		}
+		statusCatchupHadEvents = false
+		clear(pendingStatuses)
+	}
 	defer func() {
+		// Flush any partial status catch-up before recording station disconnect so browsers
+		// do not miss intermediate item status updates if the link dropped mid-backfill.
+		flushStatusCatchup()
 		if s.reg.CompareAndDelete(stationID, sc) {
 			if sc.markedNormal.Load() || replacedNormal {
 				res, dErr := db.Ingest(nil, []db.IngestStatusEvent{{
@@ -287,7 +329,7 @@ func (s *Server) handleSession(
 					s.log().Error("Failed to record station disconnect",
 						"identifier", hello.Identifier, "remote", remoteAddr, "error", dErr)
 				} else {
-					s.Notifier.OnIngest(res, identifiers, false)
+					s.Notifier.OnIngest(res, identifiers, IngestHints{})
 				}
 				s.log().Info("Station disconnected",
 					"identifier", hello.Identifier,
@@ -339,7 +381,7 @@ func (s *Server) handleSession(
 		if err != nil {
 			return hello.Identifier, err
 		}
-		s.Notifier.OnIngest(onRes, identifiers, false)
+		s.Notifier.OnIngest(onRes, identifiers, IngestHints{})
 	}
 	sc.markedNormal.Store(true)
 
@@ -431,6 +473,9 @@ func (s *Server) handleSession(
 			})
 		}
 
+		isDataBackfill := dataCatchingUp || batch.DataHasMore
+		isStatusBackfill := statusCatchingUp || batch.StatusHasMore
+
 		cursor := &db.StationCursorUpdate{
 			StationID:      stationID,
 			ClientLogID:    clientLogID,
@@ -441,7 +486,24 @@ func (s *Server) handleSession(
 		if err != nil {
 			return hello.Identifier, fmt.Errorf("ingest batch: %w", err)
 		}
-		s.Notifier.OnIngest(res, identifiers, true)
+		if isStatusBackfill {
+			if len(res.StatusEvents) > 0 || len(res.AppliedStatuses) > 0 {
+				statusCatchupHadEvents = true
+			}
+			for _, ev := range res.AppliedStatuses {
+				pendingStatuses[ev.ItemName] = ev
+			}
+		}
+		s.Notifier.OnIngest(res, identifiers, IngestHints{
+			Delayed:        true,
+			DataBackfill:   isDataBackfill,
+			StatusBackfill: isStatusBackfill,
+		})
+		dataCatchingUp = batch.DataHasMore
+		statusCatchingUp = batch.StatusHasMore
+		if isStatusBackfill && !statusCatchingUp {
+			flushStatusCatchup()
+		}
 
 		if err := syncwire.WriteFrame(stream, syncwire.FramePushAck, syncwire.EncodePushAck(batch.DataMaxSeq, batch.StatusMaxSeq)); err != nil {
 			return hello.Identifier, err

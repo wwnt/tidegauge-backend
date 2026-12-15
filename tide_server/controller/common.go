@@ -174,88 +174,109 @@ func bumpConfigAndNotify() {
 	}
 }
 
-func publishIngestResult(res db.IngestResult, identifiers map[uuid.UUID]string, delayed bool) {
-	if hub == nil {
-		return
-	}
-	const backfillCutoff = 5 * time.Minute
-	now := time.Now()
-	for _, pt := range res.DataPoints {
-		stationItem := common.StationItemStruct{StationId: pt.StationID, ItemName: pt.ItemName}
-		data := common.DataTimeStruct{
-			Value:       pt.Value,
-			Millisecond: custype.ToUnixMs(pt.RecordedAt),
-		}
-		if now.Sub(pt.RecordedAt) > backfillCutoff {
-			if delayed {
-				hub.Publish(BrokerMissingData, forwardDataStruct{
-					Type:              kMsgMissData,
-					StationItemStruct: stationItem,
-					DataTimeStruct:    data,
-				}, stationItem)
+type ingestPublishOpts struct {
+	Delayed        bool
+	DataBackfill   bool
+	StatusBackfill bool
+}
+
+func publishIngestResult(res db.IngestResult, identifiers map[uuid.UUID]string, opts ingestPublishOpts) {
+	if hub != nil {
+		for _, pt := range res.DataPoints {
+			stationItem := common.StationItemStruct{StationId: pt.StationID, ItemName: pt.ItemName}
+			data := common.DataTimeStruct{
+				Value:       pt.Value,
+				Millisecond: custype.ToUnixMs(pt.RecordedAt),
 			}
-			continue
+			if opts.DataBackfill {
+				if opts.Delayed {
+					hub.Publish(BrokerMissingData, forwardDataStruct{
+						Type:              kMsgMissData,
+						StationItemStruct: stationItem,
+						DataTimeStruct:    data,
+					}, stationItem)
+				}
+				continue
+			}
+			msgType := kMsgData
+			if pt.IsGPIO {
+				msgType = kMsgDataGpio
+			}
+			msg := forwardDataStruct{
+				Type:              msgType,
+				StationItemStruct: stationItem,
+				DataTimeStruct:    data,
+			}
+			if opts.Delayed {
+				hub.PublishDelayedData(msg, stationItem)
+			} else {
+				hub.Publish(BrokerData, msg, stationItem)
+			}
 		}
-		msgType := kMsgData
-		if pt.IsGPIO {
-			msgType = kMsgDataGpio
-		}
-		msg := forwardDataStruct{
-			Type:              msgType,
-			StationItemStruct: stationItem,
-			DataTimeStruct:    data,
-		}
-		if delayed {
-			hub.PublishDelayedData(msg, stationItem)
-		} else {
-			hub.Publish(BrokerData, msg, stationItem)
-		}
-	}
 
-	for _, ev := range res.StatusEvents {
-		identifier := identifiers[ev.StationID]
-		hub.Publish(BrokerStatusEvent, SendMsgStruct{
-			Type: kMsgStatusEvent,
-			Body: StatusEventBody{
-				Seq:        ev.Seq,
-				StationId:  ev.StationID,
-				Identifier: identifier,
-				ItemName:   ev.ItemName,
-				Status:     ev.Status,
-				Detail:     ev.Detail,
-				ChangedAt:  custype.ToUnixMs(ev.ChangedAt),
-			},
-		}, nil)
-
-		if ev.ItemName == "" {
-			hub.Publish(BrokerStatus, SendMsgStruct{
-				Type: kMsgUpdateStationStatus,
-				Body: common.StationStatusStruct{
-					StationId:          ev.StationID,
-					Identifier:         identifier,
-					StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
-				},
-			}, nil)
-		} else {
-			hub.Publish(BrokerStatus, SendMsgStruct{
-				Type: kMsgUpdateItemStatus,
-				Body: common.FullItemStatusStruct{
-					StationId:  ev.StationID,
-					Identifier: identifier,
-					RowIdItemStatusStruct: common.RowIdItemStatusStruct{
-						RowId: ev.Seq,
-						ItemStatusStruct: common.ItemStatusStruct{
-							ItemName:           ev.ItemName,
-							StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
-						},
+		// Broadcast only live status transitions that actually advanced current stations/items state.
+		// Historical catch-up batches suppress per-event broadcasts and emit a single Resync frame
+		// (plus coalesced legacy v1 status updates) once catch-up completes.
+		if !opts.StatusBackfill {
+			for _, ev := range res.AppliedStatuses {
+				identifier := identifiers[ev.StationID]
+				hub.Publish(BrokerStatusEvent, SendMsgStruct{
+					Type: kMsgStatusEvent,
+					Body: StatusEventBody{
+						Seq:        ev.Seq,
+						StationId:  ev.StationID,
+						Identifier: identifier,
+						ItemName:   ev.ItemName,
+						Status:     ev.Status,
+						Detail:     ev.Detail,
+						ChangedAt:  custype.ToUnixMs(ev.ChangedAt),
 					},
-				},
-			}, nil)
+				}, nil)
+				publishLegacyStatus(ev, identifier)
+			}
 		}
 	}
 
 	if feedNotifier != nil && (len(res.DataPoints) > 0 || len(res.StatusEvents) > 0) {
 		feedNotifier.Notify()
+	}
+}
+
+func publishLegacyStatus(ev db.InsertedStatusEvent, identifier string) {
+	if ev.ItemName == "" {
+		hub.Publish(BrokerStatus, SendMsgStruct{
+			Type: kMsgUpdateStationStatus,
+			Body: common.StationStatusStruct{
+				StationId:          ev.StationID,
+				Identifier:         identifier,
+				StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
+			},
+		}, nil)
+	} else {
+		hub.Publish(BrokerStatus, SendMsgStruct{
+			Type: kMsgUpdateItemStatus,
+			Body: common.FullItemStatusStruct{
+				StationId:  ev.StationID,
+				Identifier: identifier,
+				RowIdItemStatusStruct: common.RowIdItemStatusStruct{
+					RowId: ev.Seq,
+					ItemStatusStruct: common.ItemStatusStruct{
+						ItemName:           ev.ItemName,
+						StatusChangeStruct: common.StatusChangeStruct{Status: ev.Status, ChangedAt: custype.ToUnixMs(ev.ChangedAt)},
+					},
+				},
+			},
+		}, nil)
+	}
+}
+
+func publishStatusCatchupDone(applied []db.InsertedStatusEvent, identifiers map[uuid.UUID]string) {
+	if hub == nil {
+		return
+	}
+	hub.Publish(BrokerStatusEvent, SendMsgStruct{Type: kMsgResync}, nil)
+	for _, ev := range applied {
+		publishLegacyStatus(ev, identifiers[ev.StationID])
 	}
 }
 
@@ -274,21 +295,39 @@ func (stationInfoSyncer) SyncStationInfo(stationID uuid.UUID, info common.Statio
 
 type stationIngestNotifier struct{}
 
-func (stationIngestNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, delayed bool) {
-	publishIngestResult(res, identifiers, delayed)
+func (stationIngestNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, hints syncstation.IngestHints) {
+	publishIngestResult(res, identifiers, ingestPublishOpts{
+		Delayed:        hints.Delayed,
+		DataBackfill:   hints.DataBackfill,
+		StatusBackfill: hints.StatusBackfill,
+	})
+}
+
+func (stationIngestNotifier) OnStatusCatchupDone(applied []db.InsertedStatusEvent, identifiers map[uuid.UUID]string) {
+	publishStatusCatchupDone(applied, identifiers)
 }
 
 type relayDownstreamNotifier struct{}
 
 func (relayDownstreamNotifier) OnConfigChanged(available common.UUIDStringsMap) {
-	if len(available) > 0 {
-		hub.BroadcastAvailableChange(available)
+	if hub != nil {
+		if len(available) > 0 {
+			hub.BroadcastAvailableChange(available)
+		}
+		hub.Publish(BrokerStatusEvent, SendMsgStruct{Type: kMsgResync}, nil)
 	}
 	if feedNotifier != nil {
 		feedNotifier.Notify()
 	}
 }
 
-func (relayDownstreamNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string) {
-	publishIngestResult(res, identifiers, false)
+func (relayDownstreamNotifier) OnIngest(res db.IngestResult, identifiers map[uuid.UUID]string, hints relay.IngestHints) {
+	publishIngestResult(res, identifiers, ingestPublishOpts{
+		DataBackfill:   hints.DataBackfill,
+		StatusBackfill: hints.StatusBackfill,
+	})
+}
+
+func (relayDownstreamNotifier) OnStatusCatchupDone(applied []db.InsertedStatusEvent, identifiers map[uuid.UUID]string) {
+	publishStatusCatchupDone(applied, identifiers)
 }

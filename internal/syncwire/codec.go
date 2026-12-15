@@ -9,7 +9,13 @@ import (
 	"github.com/google/uuid"
 )
 
-const wireCodecVersion byte = 1
+const (
+	wireCodecVersion byte = 2
+
+	hasMoreFlagData   byte = 1 << 0
+	hasMoreFlagStatus byte = 1 << 1
+	hasMoreFlagMask   byte = hasMoreFlagData | hasMoreFlagStatus
+)
 
 // DataColumn stores readings for one item (and one station when relayed) in columnar form.
 // Timestamps and Values must have the same length and timestamps should be sorted ascending
@@ -33,10 +39,12 @@ type StatusEvent struct {
 
 // Batch is the station-to-server push payload carrying up to one batch of data and status events.
 type Batch struct {
-	DataMaxSeq   int64
-	StatusMaxSeq int64
-	Columns      []DataColumn
-	StatusEvents []StatusEvent
+	DataMaxSeq    int64
+	StatusMaxSeq  int64
+	DataHasMore   bool
+	StatusHasMore bool
+	Columns       []DataColumn
+	StatusEvents  []StatusEvent
 }
 
 // Empty reports whether the batch contains neither data points nor status events.
@@ -50,15 +58,35 @@ type RelayFeed struct {
 	ConfigVersion int64
 	NextDataSeq   int64
 	NextStatusSeq int64
-	HasMore       bool
+	DataHasMore   bool
+	StatusHasMore bool
 	Columns       []DataColumn
 	StatusEvents  []StatusEvent
+}
+
+func encodeHasMoreFlags(dataHasMore, statusHasMore bool) byte {
+	var flags byte
+	if dataHasMore {
+		flags |= hasMoreFlagData
+	}
+	if statusHasMore {
+		flags |= hasMoreFlagStatus
+	}
+	return flags
+}
+
+func decodeHasMoreFlags(flags byte) (dataHasMore, statusHasMore bool, err error) {
+	if flags&^hasMoreFlagMask != 0 {
+		return false, false, fmt.Errorf("invalid has_more flags byte: %d", flags)
+	}
+	return flags&hasMoreFlagData != 0, flags&hasMoreFlagStatus != 0, nil
 }
 
 // EncodeBatch serializes a station batch in compact binary columnar format.
 func EncodeBatch(b Batch) ([]byte, error) {
 	buf := make([]byte, 0, 256)
 	buf = append(buf, wireCodecVersion)
+	buf = append(buf, encodeHasMoreFlags(b.DataHasMore, b.StatusHasMore))
 	buf = binary.AppendVarint(buf, b.DataMaxSeq)
 	buf = binary.AppendVarint(buf, b.StatusMaxSeq)
 
@@ -86,6 +114,13 @@ func DecodeBatch(raw []byte) (Batch, error) {
 	}
 
 	var b Batch
+	flags, err := r.readByte()
+	if err != nil {
+		return Batch{}, err
+	}
+	if b.DataHasMore, b.StatusHasMore, err = decodeHasMoreFlags(flags); err != nil {
+		return Batch{}, err
+	}
 	if b.DataMaxSeq, err = r.readVarint(); err != nil {
 		return Batch{}, err
 	}
@@ -112,11 +147,7 @@ func EncodeRelayFeed(f RelayFeed) ([]byte, error) {
 	buf = binary.AppendVarint(buf, f.ConfigVersion)
 	buf = binary.AppendVarint(buf, f.NextDataSeq)
 	buf = binary.AppendVarint(buf, f.NextStatusSeq)
-	if f.HasMore {
-		buf = append(buf, 1)
-	} else {
-		buf = append(buf, 0)
-	}
+	buf = append(buf, encodeHasMoreFlags(f.DataHasMore, f.StatusHasMore))
 
 	var err error
 	buf, err = appendColumns(buf, f.Columns, true)
@@ -154,17 +185,12 @@ func DecodeRelayFeed(raw []byte) (RelayFeed, error) {
 	if f.NextStatusSeq, err = r.readVarint(); err != nil {
 		return RelayFeed{}, err
 	}
-	moreByte, err := r.readByte()
+	flags, err := r.readByte()
 	if err != nil {
 		return RelayFeed{}, err
 	}
-	switch moreByte {
-	case 0:
-		f.HasMore = false
-	case 1:
-		f.HasMore = true
-	default:
-		return RelayFeed{}, fmt.Errorf("invalid has_more byte: %d", moreByte)
+	if f.DataHasMore, f.StatusHasMore, err = decodeHasMoreFlags(flags); err != nil {
+		return RelayFeed{}, err
 	}
 
 	if f.Columns, err = readColumns(&r, true); err != nil {

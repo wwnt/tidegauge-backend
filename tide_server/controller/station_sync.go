@@ -175,7 +175,7 @@ func handleStationConnStream1(conn net.Conn, session *yamux.Session) {
 				slog.Error("Failed to save data history", "item_name", body.ItemName, "error", err)
 				return
 			}
-			publishIngestResult(res, identifiers, true)
+			publishIngestResult(res, identifiers, ingestPublishOpts{Delayed: true})
 		case common.MsgRpiStatus:
 			var body common.RpiStatusTimeStruct
 			if err = json.Unmarshal(msg.Body, &body); err != nil {
@@ -223,5 +223,5 @@ func saveAndUpdateItemStatus(stationId uuid.UUID, identifier string, statusLog c
 		slog.Error("Failed to update and save status log", "item_name", statusLog.ItemName, "error", err)
 		return
 	}
-	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, false)
+	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, ingestPublishOpts{})
 }

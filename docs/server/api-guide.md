@@ -110,7 +110,7 @@ On Raspberry Pi stations with `vcgencmd`, CPU temperature appears as an item und
 - `GET /sea/ioc/{code}/history`: recent IOC station history tuples `[[timestamp, value], ...]`.
 
 ### 7. WebSocket Streams
-- `GET /ws/global`: pushes unified status change frames `{"type": "StatusEvent", "body": {"seq", "station_id", "identifier", "item_name", "status", "detail", "changed_at"}}`.
+- `GET /ws/global`: pushes live status change frames `{"type": "StatusEvent", "body": {"seq", "station_id", "identifier", "item_name", "status", "detail", "changed_at"}}` and silent refresh signals `{"type": "Resync"}` after upstream config changes or historical status catch-up completes.
 - `GET /ws/data`: accepts subscription maps `{station_id: [item_name, ...]}` and streams live readings.
 
 ### 8. Server-to-Server Compatibility Routes

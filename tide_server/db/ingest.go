@@ -69,10 +69,17 @@ type InsertedStatusEvent struct {
 	Detail    string
 }
 
-// IngestResult returns only rows newly committed in the Ingest transaction.
+// IngestResult returns rows newly committed in the Ingest transaction.
+//
+// StatusEvents contains every newly inserted historical row in status_events (for audit and
+// downstream relay feed propagation). AppliedStatuses contains at most one event per
+// (station_id, item_name) whose monotonic UPDATE actually advanced stations.status or
+// items.status in this transaction — callers pushing live status updates to browsers must use
+// AppliedStatuses so historical backfills never clobber newer live state.
 type IngestResult struct {
-	DataPoints   []InsertedPoint
-	StatusEvents []InsertedStatusEvent
+	DataPoints      []InsertedPoint
+	StatusEvents    []InsertedStatusEvent
+	AppliedStatuses []InsertedStatusEvent
 }
 
 type stationItemKey struct {
@@ -123,7 +130,7 @@ func Ingest(
 	}
 
 	if len(statuses) > 0 {
-		result.StatusEvents, err = ingestStatusesTx(tx, statuses)
+		result.StatusEvents, result.AppliedStatuses, err = ingestStatusesTx(tx, statuses)
 		if err != nil {
 			return IngestResult{}, err
 		}
@@ -311,7 +318,7 @@ func ingestPointsTx(tx *sql.Tx, points []IngestPoint) ([]InsertedPoint, error) {
 	return inserted, nil
 }
 
-func ingestStatusesTx(tx *sql.Tx, statuses []IngestStatusEvent) ([]InsertedStatusEvent, error) {
+func ingestStatusesTx(tx *sql.Tx, statuses []IngestStatusEvent) ([]InsertedStatusEvent, []InsertedStatusEvent, error) {
 	seen := make(map[statusDedupKey]struct{}, len(statuses))
 	latestTarget := make(map[stationItemKey]IngestStatusEvent)
 
@@ -358,48 +365,126 @@ func ingestStatusesTx(tx *sql.Tx, statuses []IngestStatusEvent) ([]InsertedStatu
 		stationIDArgs, itemNameArgs, tsArgs, statusArgs, detailArgs,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var inserted []InsertedStatusEvent
+	insertedByKey := make(map[statusDedupKey]InsertedStatusEvent, len(statuses))
 	for rows.Next() {
 		var ev InsertedStatusEvent
 		if err = rows.Scan(&ev.Seq, &ev.StationID, &ev.ItemName, &ev.ChangedAt, &ev.Status, &ev.Detail); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		ev.ChangedAt = ev.ChangedAt.UTC()
+		ev.ChangedAt = ev.ChangedAt.UTC().Truncate(time.Microsecond)
 		inserted = append(inserted, ev)
+		insertedByKey[statusDedupKey{
+			stationID:    ev.StationID,
+			itemName:     ev.ItemName,
+			changedMicro: ev.ChangedAt.UnixMicro(),
+			status:       ev.Status,
+		}] = ev
 	}
 	if err = rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	_ = rows.Close()
 
-	for target, latest := range latestTarget {
+	applied, err := applyLatestStatusesTx(tx, latestTarget, insertedByKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return inserted, applied, nil
+}
+
+func applyLatestStatusesTx(
+	tx *sql.Tx,
+	latestTarget map[stationItemKey]IngestStatusEvent,
+	insertedByKey map[statusDedupKey]InsertedStatusEvent,
+) ([]InsertedStatusEvent, error) {
+	if len(latestTarget) == 0 {
+		return nil, nil
+	}
+
+	targets := make([]stationItemKey, 0, len(latestTarget))
+	for k := range latestTarget {
+		targets = append(targets, k)
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		if a, b := targets[i].stationID.String(), targets[j].stationID.String(); a != b {
+			return a < b
+		}
+		return targets[i].itemName < targets[j].itemName
+	})
+
+	var applied []InsertedStatusEvent
+	for _, target := range targets {
+		latest := latestTarget[target]
+		var (
+			res sql.Result
+			err error
+		)
 		if target.itemName == "" {
-			if _, err = tx.Exec(
+			res, err = tx.Exec(
 				`update stations set status = $2, status_changed_at = $3
 				  where id = $1
 				    and (status_changed_at < $3 or (status_changed_at = $3 and status != $2))`,
 				target.stationID, latest.Status, latest.ChangedAt,
-			); err != nil {
-				return nil, err
-			}
-			continue
+			)
+		} else {
+			res, err = tx.Exec(
+				`update items set status = $3, status_changed_at = $4
+				  where station_id = $1 and name = $2
+				    and (status_changed_at < $4 or (status_changed_at = $4 and status != $3))`,
+				target.stationID, target.itemName, latest.Status, latest.ChangedAt,
+			)
 		}
-		if _, err = tx.Exec(
-			`update items set status = $3, status_changed_at = $4
-			  where station_id = $1 and name = $2
-			    and (status_changed_at < $4 or (status_changed_at = $4 and status != $3))`,
-			target.stationID, target.itemName, latest.Status, latest.ChangedAt,
-		); err != nil {
+		if err != nil {
 			return nil, err
 		}
-	}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
 
-	return inserted, nil
+		ev := InsertedStatusEvent{
+			StationID: latest.StationID,
+			ItemName:  latest.ItemName,
+			ChangedAt: latest.ChangedAt,
+			Status:    latest.Status,
+			Detail:    latest.Detail,
+		}
+		key := statusDedupKey{
+			stationID:    latest.StationID,
+			itemName:     latest.ItemName,
+			changedMicro: latest.ChangedAt.UnixMicro(),
+			status:       latest.Status,
+		}
+		if ins, ok := insertedByKey[key]; ok {
+			ev.Seq = ins.Seq
+			ev.Detail = ins.Detail
+		} else {
+			var seq int64
+			var detail string
+			qErr := tx.QueryRow(
+				`select seq, detail from status_events
+				  where station_id = $1 and item_name = $2 and changed_at = $3 and status = $4`,
+				latest.StationID, latest.ItemName, latest.ChangedAt, latest.Status,
+			).Scan(&seq, &detail)
+			if qErr == nil {
+				ev.Seq = seq
+				ev.Detail = detail
+			} else if qErr != sql.ErrNoRows {
+				return nil, qErr
+			}
+		}
+		applied = append(applied, ev)
+	}
+	return applied, nil
 }
 
 // GetStationCursor reads a station's stored client_log_id and sequence watermarks.
@@ -436,7 +521,15 @@ func QueryRelayFeed(
 	statusAfter int64,
 	limit int,
 	dataDelay time.Duration,
-) (columns []syncwire.DataColumn, nextDataSeq int64, events []syncwire.StatusEvent, nextStatusSeq int64, hasMore bool, err error) {
+) (
+	columns []syncwire.DataColumn,
+	nextDataSeq int64,
+	dataHasMore bool,
+	events []syncwire.StatusEvent,
+	nextStatusSeq int64,
+	statusHasMore bool,
+	err error,
+) {
 	if limit <= 0 {
 		limit = 1000
 	}
@@ -453,7 +546,7 @@ func QueryRelayFeed(
 			`select min(seq) from item_data where seq > $1 and recorded_at > $2`,
 			dataAfter, cutoff,
 		).Scan(&barrier); err != nil {
-			return nil, dataAfter, nil, statusAfter, false, err
+			return nil, dataAfter, false, nil, statusAfter, false, err
 		}
 		if barrier.Valid {
 			v := barrier.Int64 - 1
@@ -461,19 +554,17 @@ func QueryRelayFeed(
 		}
 	}
 
-	var dataHasMore bool
 	columns, nextDataSeq, dataHasMore, err = queryRelayDataColumns(username, isAdmin, dataAfter, dataUpperSeq, limit)
 	if err != nil {
-		return nil, dataAfter, nil, statusAfter, false, err
+		return nil, dataAfter, false, nil, statusAfter, false, err
 	}
 
-	var statusHasMore bool
 	events, nextStatusSeq, statusHasMore, err = queryRelayStatusEvents(username, isAdmin, statusAfter, limit)
 	if err != nil {
-		return nil, dataAfter, nil, statusAfter, false, err
+		return nil, dataAfter, false, nil, statusAfter, false, err
 	}
 
-	return columns, nextDataSeq, events, nextStatusSeq, dataHasMore || statusHasMore, nil
+	return columns, nextDataSeq, dataHasMore, events, nextStatusSeq, statusHasMore, nil
 }
 
 func queryRelayDataColumns(

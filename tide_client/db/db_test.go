@@ -67,8 +67,28 @@ func TestReadNextBatchPreservesOtherCursorWhenOneTableEmpty(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, batch.DataMaxSeq)
 	assert.EqualValues(t, 3, batch.StatusMaxSeq, "StatusMaxSeq must stay at afterStatusSeq when no new status events exist")
+	assert.False(t, batch.DataHasMore)
+	assert.False(t, batch.StatusHasMore)
 	assert.Len(t, batch.Columns, 1)
 	assert.Empty(t, batch.StatusEvents)
+}
+
+func TestReadNextBatchReportsIndependentHasMoreFlags(t *testing.T) {
+	require.NoError(t, ResetFixtures())
+	// Seed has 2 item_data rows and 3 status_events rows.
+	// With limit=2: data fits exactly (DataHasMore=false), status has 1 remaining (StatusHasMore=true).
+	b1, err := ReadNextBatch(0, 0, 2)
+	require.NoError(t, err)
+	assert.False(t, b1.DataHasMore)
+	assert.True(t, b1.StatusHasMore)
+	assert.Len(t, b1.StatusEvents, 2)
+
+	b2, err := ReadNextBatch(b1.DataMaxSeq, b1.StatusMaxSeq, 2)
+	require.NoError(t, err)
+	assert.False(t, b2.DataHasMore)
+	assert.False(t, b2.StatusHasMore)
+	assert.Empty(t, b2.Columns)
+	assert.Len(t, b2.StatusEvents, 1)
 }
 
 func TestReconcileSyncStateAndAck(t *testing.T) {

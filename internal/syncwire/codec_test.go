@@ -9,8 +9,10 @@ import (
 
 func TestBatchRoundTrip(t *testing.T) {
 	want := Batch{
-		DataMaxSeq:   42,
-		StatusMaxSeq: 7,
+		DataMaxSeq:    42,
+		StatusMaxSeq:  7,
+		DataHasMore:   true,
+		StatusHasMore: false,
 		Columns: []DataColumn{
 			{
 				ItemName:   "water_level",
@@ -78,7 +80,8 @@ func TestRelayFeedRoundTrip(t *testing.T) {
 		ConfigVersion: 9,
 		NextDataSeq:   1000,
 		NextStatusSeq: 55,
-		HasMore:       true,
+		DataHasMore:   true,
+		StatusHasMore: false,
 		Columns: []DataColumn{
 			{
 				StationID:  st1,
@@ -114,7 +117,11 @@ func TestCodecRejectsInvalidPayloads(t *testing.T) {
 	_, err = EncodeBatch(Batch{Columns: []DataColumn{{ItemName: "", Timestamps: []int64{1}, Values: []float64{1}}}})
 	require.Error(t, err)
 
+	_, err = DecodeBatch([]byte{1, 0, 0, 0, 0})
+	require.Error(t, err)
 	_, err = DecodeBatch([]byte{99, 0, 0})
+	require.Error(t, err)
+	_, err = DecodeRelayFeed([]byte{1, 0})
 	require.Error(t, err)
 
 	raw, err := EncodeBatch(Batch{Columns: []DataColumn{{ItemName: "x", Timestamps: []int64{1, 2}, Values: []float64{3, 4}}}})
@@ -123,4 +130,17 @@ func TestCodecRejectsInvalidPayloads(t *testing.T) {
 	require.Error(t, err)
 	_, err = DecodeBatch(append(raw, 0))
 	require.Error(t, err)
+
+	// Invalid has_more flags bits must be rejected.
+	badBatch := append([]byte(nil), raw...)
+	badBatch[1] = 0x04
+	_, err = DecodeBatch(badBatch)
+	require.Error(t, err)
+
+	feedRaw, err := EncodeRelayFeed(RelayFeed{LogID: uuid.New(), DataHasMore: true, StatusHasMore: true})
+	require.NoError(t, err)
+	gotFeed, err := DecodeRelayFeed(feedRaw)
+	require.NoError(t, err)
+	require.True(t, gotFeed.DataHasMore)
+	require.True(t, gotFeed.StatusHasMore)
 }

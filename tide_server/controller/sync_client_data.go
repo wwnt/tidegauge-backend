@@ -107,6 +107,6 @@ func fillMissDataClient(conn net.Conn) (retOk bool) {
 		slog.Error("Failed to save miss data history", "error", err)
 		return
 	}
-	publishIngestResult(res, nil, true)
+	publishIngestResult(res, nil, ingestPublishOpts{Delayed: true, DataBackfill: true})
 	return true
 }

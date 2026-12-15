@@ -22,13 +22,34 @@ const (
 	maxFeedWaitSec     = 60
 )
 
+// ConfigItem carries pure item configuration metadata (no live status) for GET /relay/config.
+type ConfigItem struct {
+	StationId  uuid.UUID `json:"station_id"`
+	Name       string    `json:"name"`
+	Type       string    `json:"type"`
+	DeviceName string    `json:"device_name"`
+}
+
+// ConfigStation carries pure station configuration metadata (no live status) for GET /relay/config.
+type ConfigStation struct {
+	Id         uuid.UUID       `json:"id"`
+	Identifier string          `json:"identifier"`
+	Name       string          `json:"name"`
+	Location   json.RawMessage `json:"location,omitempty"`
+	Cameras    json.RawMessage `json:"cameras,omitempty"`
+	Devices    []db.Device     `json:"devices,omitempty"`
+	Items      []ConfigItem    `json:"items,omitempty"`
+}
+
 // ConfigSnapshot is returned by GET /relay/config.
+// It carries only configuration metadata and sequence watermarks; runtime status transitions flow
+// exclusively through GET /relay/feed.
 type ConfigSnapshot struct {
 	LogID           uuid.UUID             `json:"log_id"`
 	ConfigVersion   int64                 `json:"config_version"`
 	LatestDataSeq   int64                 `json:"latest_data_seq"`
 	LatestStatusSeq int64                 `json:"latest_status_seq"`
-	Stations        []db.StationFullInfo  `json:"stations"`
+	Stations        []ConfigStation       `json:"stations"`
 	DeviceRecords   []db.DeviceRecord     `json:"device_records"`
 	Available       common.UUIDStringsMap `json:"available"`
 }
@@ -114,23 +135,6 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 			permitted[stationID] = set
 		}
 
-		filteredStations := make([]db.StationFullInfo, 0, len(permitted))
-		for _, st := range stationsFull {
-			allowedItems := permitted[st.Id]
-			if len(allowedItems) == 0 {
-				continue
-			}
-			stCopy := st
-			stCopy.Items = make([]db.Item, 0, len(allowedItems))
-			for _, it := range st.Items {
-				if _, ok := allowedItems[it.Name]; ok {
-					stCopy.Items = append(stCopy.Items, it)
-				}
-			}
-			filteredStations = append(filteredStations, stCopy)
-		}
-		stationsFull = filteredStations
-
 		filteredRecords := make([]db.DeviceRecord, 0, len(deviceRecords))
 		for _, dr := range deviceRecords {
 			if len(permitted[dr.StationId]) > 0 {
@@ -138,6 +142,40 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		deviceRecords = filteredRecords
+	}
+
+	configStations := make([]ConfigStation, 0, len(stationsFull))
+	for _, st := range stationsFull {
+		var allowedItems map[string]struct{}
+		if !isAdmin {
+			allowedItems = permitted[st.Id]
+			if len(allowedItems) == 0 {
+				continue
+			}
+		}
+		cfgItems := make([]ConfigItem, 0, len(st.Items))
+		for _, it := range st.Items {
+			if !isAdmin {
+				if _, ok := allowedItems[it.Name]; !ok {
+					continue
+				}
+			}
+			cfgItems = append(cfgItems, ConfigItem{
+				StationId:  it.StationId,
+				Name:       it.Name,
+				Type:       it.Type,
+				DeviceName: it.DeviceName,
+			})
+		}
+		configStations = append(configStations, ConfigStation{
+			Id:         st.Id,
+			Identifier: st.Identifier,
+			Name:       st.Name,
+			Location:   st.Location,
+			Cameras:    st.Cameras,
+			Devices:    st.Devices,
+			Items:      cfgItems,
+		})
 	}
 
 	avail := make(common.UUIDStringsMap)
@@ -155,7 +193,7 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 		ConfigVersion:   syncState.ConfigVersion,
 		LatestDataSeq:   latestDataSeq,
 		LatestStatusSeq: latestStatusSeq,
-		Stations:        stationsFull,
+		Stations:        configStations,
 		DeviceRecords:   deviceRecords,
 		Available:       avail,
 	}
@@ -225,7 +263,7 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		cols, nextDataSeq, events, nextStatusSeq, hasMore, err := db.QueryRelayFeed(
+		cols, nextDataSeq, dataHasMore, events, nextStatusSeq, statusHasMore, err := db.QueryRelayFeed(
 			username, isAdmin, dataAfter, statusAfter, int(limit64), dataDelay,
 		)
 		if err != nil {
@@ -243,7 +281,8 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 				ConfigVersion: syncState.ConfigVersion,
 				NextDataSeq:   nextDataSeq,
 				NextStatusSeq: nextStatusSeq,
-				HasMore:       hasMore,
+				DataHasMore:   dataHasMore,
+				StatusHasMore: statusHasMore,
 				Columns:       cols,
 				StatusEvents:  events,
 			})

@@ -172,7 +172,7 @@ func ReadMissData(decoder *json.Decoder, stationId uuid.UUID) (retOk bool) {
 		slog.Error("Failed to save miss data history", "station_id", stationId, "error", err)
 		return
 	}
-	publishIngestResult(res, nil, true)
+	publishIngestResult(res, nil, ingestPublishOpts{Delayed: true, DataBackfill: true})
 	return true
 }
 
@@ -214,6 +214,8 @@ func ReadMissStatusLogs(decoder *json.Decoder, stationId uuid.UUID) (retOk bool)
 				},
 			},
 		}, nil)
+	}
+	for _, ev := range res.AppliedStatuses {
 		hub.Publish(BrokerStatusEvent, SendMsgStruct{
 			Type: kMsgStatusEvent,
 			Body: StatusEventBody{

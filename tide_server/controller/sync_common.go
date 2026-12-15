@@ -27,6 +27,7 @@ const (
 	kMsgMissItemStatus        = "MissItemStatus"
 	kMsgUpdateItemStatus      = "UpdateItemStatus"
 	kMsgStatusEvent           = "StatusEvent"
+	kMsgResync                = "Resync"
 	kMsgMissData              = "MissData"
 	kMsgData                  = "data"
 	kMsgDataGpio              = "data_gpio"
@@ -70,7 +71,7 @@ func updateStationStatusAndBroadcast(stationId uuid.UUID, identifier string, sta
 		slog.Error("Failed to update station status", "station_id", stationId, "status", status, "error", err)
 		return false
 	}
-	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, false)
+	publishIngestResult(res, map[uuid.UUID]string{stationId: identifier}, ingestPublishOpts{})
 	return true
 }
 

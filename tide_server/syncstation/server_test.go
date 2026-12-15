@@ -76,15 +76,35 @@ func (fakeInfoSyncer) SyncStationInfo(stationID uuid.UUID, info common.StationIn
 }
 
 type fakeNotifier struct {
-	mu     sync.Mutex
-	points int
-	events int
+	mu               sync.Mutex
+	points           int
+	events           int
+	backfillPoints   int
+	livePoints       int
+	liveApplied      []db.InsertedStatusEvent
+	catchupDoneCalls int
+	catchupApplied   []db.InsertedStatusEvent
 }
 
-func (n *fakeNotifier) OnIngest(res db.IngestResult, _ map[uuid.UUID]string, _ bool) {
+func (n *fakeNotifier) OnIngest(res db.IngestResult, _ map[uuid.UUID]string, hints syncstation.IngestHints) {
 	n.mu.Lock()
 	n.points += len(res.DataPoints)
 	n.events += len(res.StatusEvents)
+	if hints.DataBackfill {
+		n.backfillPoints += len(res.DataPoints)
+	} else {
+		n.livePoints += len(res.DataPoints)
+	}
+	if !hints.StatusBackfill {
+		n.liveApplied = append(n.liveApplied, res.AppliedStatuses...)
+	}
+	n.mu.Unlock()
+}
+
+func (n *fakeNotifier) OnStatusCatchupDone(applied []db.InsertedStatusEvent, _ map[uuid.UUID]string) {
+	n.mu.Lock()
+	n.catchupDoneCalls++
+	n.catchupApplied = append(n.catchupApplied, applied...)
 	n.mu.Unlock()
 }
 
@@ -337,4 +357,111 @@ func TestStationSyncTokenAuthAndSessionReplacement(t *testing.T) {
 		})
 		return qErr == nil && len(p.Items) == 2 && p.Items[0].Status == common.Disconnected
 	}, 3*time.Second, 20*time.Millisecond)
+}
+
+func TestStationMultiBatchCatchupSuppressesLiveAndFlushesResync(t *testing.T) {
+	resetStationTestDB(t)
+
+	st := db.Station{Identifier: "st_catchup", Name: "Station Catchup"}
+	require.NoError(t, db.EditStation(&st))
+
+	notifier := &fakeNotifier{}
+	srv := &syncstation.Server{
+		InfoSyncer: fakeInfoSyncer{},
+		Notifier:   notifier,
+	}
+
+	cConn, sConn := net.Pipe()
+	cSess, err := yamux.Client(cConn, nil)
+	require.NoError(t, err)
+	defer func() { _ = cSess.Close() }()
+	sSess, err := yamux.Server(sConn, nil)
+	require.NoError(t, err)
+	defer func() { _ = sSess.Close() }()
+
+	srvDone := make(chan error, 1)
+	go func() {
+		stream, aErr := sSess.Accept()
+		if aErr != nil {
+			srvDone <- aErr
+			return
+		}
+		defer func() { _ = stream.Close() }()
+		srvDone <- srv.HandleSession(context.Background(), sSess, stream, "10.0.0.2:1234")
+	}()
+
+	mainStream, err := cSess.Open()
+	require.NoError(t, err)
+
+	require.NoError(t, syncwire.WriteJSONFrame(mainStream, syncwire.FrameHello, syncwire.Hello{
+		Identifier:  st.Identifier,
+		ClientLogID: uuid.NewString(),
+		Devices:     common.StringMapMap{"dev1": {"water_level": "water_level"}},
+	}))
+	kind, _, err := syncwire.ReadFrame(mainStream, 0)
+	require.NoError(t, err)
+	require.Equal(t, syncwire.FrameHelloAck, kind)
+
+	pushBatch := func(b syncwire.Batch) {
+		raw, eErr := syncwire.EncodeBatch(b)
+		require.NoError(t, eErr)
+		require.NoError(t, syncwire.WriteFrame(mainStream, syncwire.FramePushBatch, raw))
+		k, _, rErr := syncwire.ReadFrame(mainStream, 0)
+		require.NoError(t, rErr)
+		require.Equal(t, syncwire.FramePushAck, k)
+	}
+
+	// Batch 1 (backfill): DataHasMore=true, StatusHasMore=true -> intermediate Abnormal@1000 suppressed.
+	pushBatch(syncwire.Batch{
+		DataMaxSeq:    1,
+		StatusMaxSeq:  1,
+		DataHasMore:   true,
+		StatusHasMore: true,
+		Columns:       []syncwire.DataColumn{{ItemName: "water_level", Timestamps: []int64{1000}, Values: []float64{1.0}}},
+		StatusEvents:  []syncwire.StatusEvent{{ItemName: "water_level", ChangedAt: 1000, Status: common.Abnormal, Detail: "timeout"}},
+	})
+
+	// Batch 2 (finishes both backfills): DataHasMore=false, StatusHasMore=false -> OnStatusCatchupDone fires once with Normal@2000.
+	pushBatch(syncwire.Batch{
+		DataMaxSeq:    2,
+		StatusMaxSeq:  2,
+		DataHasMore:   false,
+		StatusHasMore: false,
+		Columns:       []syncwire.DataColumn{{ItemName: "water_level", Timestamps: []int64{2000}, Values: []float64{2.0}}},
+		StatusEvents:  []syncwire.StatusEvent{{ItemName: "water_level", ChangedAt: 2000, Status: common.Normal}},
+	})
+
+	// Batch 3 (live): broadcasts live point and live status transition immediately.
+	pushBatch(syncwire.Batch{
+		DataMaxSeq:    3,
+		StatusMaxSeq:  3,
+		DataHasMore:   false,
+		StatusHasMore: false,
+		Columns:       []syncwire.DataColumn{{ItemName: "water_level", Timestamps: []int64{3000}, Values: []float64{3.0}}},
+		StatusEvents:  []syncwire.StatusEvent{{ItemName: "water_level", ChangedAt: 3000, Status: common.Abnormal, Detail: "live"}},
+	})
+
+	_ = mainStream.Close()
+	_ = cSess.Close()
+	require.NoError(t, <-srvDone)
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	require.Equal(t, 2, notifier.backfillPoints)
+	require.Equal(t, 1, notifier.livePoints)
+	require.Equal(t, 1, notifier.catchupDoneCalls)
+	require.Len(t, notifier.catchupApplied, 1)
+	require.Equal(t, common.Normal, notifier.catchupApplied[0].Status)
+	require.EqualValues(t, 2000, notifier.catchupApplied[0].ChangedAt.UnixMilli())
+
+	// Live item transitions: only the live Batch 3 Abnormal@3000 (not Batch 1/2 backfill).
+	var itemLive []db.InsertedStatusEvent
+	for _, ev := range notifier.liveApplied {
+		if ev.ItemName == "water_level" {
+			itemLive = append(itemLive, ev)
+		}
+	}
+	require.Len(t, itemLive, 1)
+	require.Equal(t, common.Abnormal, itemLive[0].Status)
+	require.EqualValues(t, 3000, itemLive[0].ChangedAt.UnixMilli())
 }
