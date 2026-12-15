@@ -24,6 +24,27 @@ func normalizeStationResponse(s db.Station) db.Station {
 	return s
 }
 
+func normalizePublicStationResponse(s db.PublicStation) db.PublicStation {
+	if len(s.Location) == 0 {
+		s.Location = json.RawMessage("null")
+	}
+	return s
+}
+
+func ListPublicStations(w http.ResponseWriter, _ *http.Request) {
+	stations, err := db.GetPublicStations()
+	if err != nil {
+		slog.Error("Failed to get public stations list", "error", err)
+		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to list stations")
+		return
+	}
+	stations = nonNilSlice(stations)
+	for i := range stations {
+		stations[i] = normalizePublicStationResponse(stations[i])
+	}
+	writeJSON(w, http.StatusOK, stations)
+}
+
 func ListStations(w http.ResponseWriter, _ *http.Request) {
 	stations, err := db.GetStations()
 	if err != nil {

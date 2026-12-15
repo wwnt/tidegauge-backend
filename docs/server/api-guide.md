@@ -50,6 +50,7 @@ Authorization: Bearer <access_token>
 - `PUT /auth/me` (auth): JSON `{"email", "password?"}` → `200` updated user.
 
 ### 2. Stations, Devices & Items
+- `GET /stations/public` (public): returns active stations (`deleted_at IS NULL`) with non-sensitive overview fields only (`id`, `name`, `location`) for unauthenticated display (e.g. login page map).
 - `GET /stations` (auth): returns active stations (`deleted_at IS NULL`) with `id`, `identifier`, `name`, `ip_addr`, `location`, `partner`, `status`, `status_changed_at`, `cameras` (always an array), `upstream`.
 - `POST /stations` (admin): JSON `{"identifier", "name", "location", "partner"}` → `201` created station with generated `id` (`409` `station_identifier_exists` on duplicate).
 - `PUT /stations/{station_id}` (admin): JSON `{"identifier?", "name", "location", "partner"}` → `200` updated station (`404` if not found).

@@ -194,6 +194,68 @@ func TestUpstreamsHidePasswordAndReturnID(t *testing.T) {
 	require.Equal(t, "relay-user", got[0].Username)
 }
 
+// GET /stations/public 无需鉴权，但只能返回 id/name/location，不得泄露 IP、合作伙伴联系方式、摄像头、同步令牌等敏感字段，
+// 且已软删除的站点不可见；GET /stations 仍必须要求鉴权。
+func TestPublicStationsEndpointExposesOnlySafeFields(t *testing.T) {
+	truncateDB(t)
+
+	// Unauthenticated GET /stations must remain protected.
+	w := doJSON(t, http.MethodGet, "/stations", "", nil)
+	requireProblem(t, w, http.StatusUnauthorized, errCodeUnauthorized)
+
+	// Empty list serializes as [] rather than null.
+	w = doJSON(t, http.MethodGet, "/stations/public", "", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "[]", strings.TrimSpace(w.Body.String()))
+
+	code, adminToken := login(t, test.AdminUsername, test.AdminPassword)
+	require.Equal(t, http.StatusOK, code)
+
+	w = doJSON(t, http.MethodPost, "/stations", adminToken, stationWriteRequest{
+		Identifier: "pub-active",
+		Name:       "Lagos",
+		Location:   json.RawMessage(`{"name":"Lagos, Nigeria","position":"6.418,3.410"}`),
+		Partner:    json.RawMessage(`{"name":"secret@partner.example","contact":"+234-555-0100"}`),
+	})
+	require.Equal(t, http.StatusCreated, w.Code)
+	var active db.Station
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &active))
+	require.NoError(t, db.EditStationNotSync(active.Id, "10.99.88.77"))
+	require.NoError(t, db.SetStationSyncToken(active.Id, "super-secret-sync-token"))
+	_, err := db.SyncStationCannotEdit(active.Id, json.RawMessage(`["cam-secret"]`))
+	require.NoError(t, err)
+
+	w = doJSON(t, http.MethodPost, "/stations", adminToken, stationWriteRequest{
+		Identifier: "pub-deleted",
+		Name:       "Removed Station",
+		Location:   json.RawMessage(`{"name":"Gone","position":"0,0"}`),
+	})
+	require.Equal(t, http.StatusCreated, w.Code)
+	var deleted db.Station
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &deleted))
+	w = doJSON(t, http.MethodDelete, "/stations/"+deleted.Id.String(), adminToken, nil)
+	require.Equal(t, http.StatusNoContent, w.Code)
+
+	w = doJSON(t, http.MethodGet, "/stations/public", "", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	raw := w.Body.String()
+	require.NotContains(t, raw, "10.99.88.77")
+	require.NotContains(t, raw, "secret@partner.example")
+	require.NotContains(t, raw, "+234-555-0100")
+	require.NotContains(t, raw, "super-secret-sync-token")
+	require.NotContains(t, raw, "cam-secret")
+	require.NotContains(t, raw, "pub-active")
+	require.NotContains(t, raw, "Removed Station")
+
+	var rows []map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &rows))
+	require.Len(t, rows, 1)
+	require.Equal(t, active.Id.String(), rows[0]["id"])
+	require.Equal(t, "Lagos", rows[0]["name"])
+	require.Equal(t, map[string]any{"name": "Lagos, Nigeria", "position": "6.418,3.410"}, rows[0]["location"])
+	require.Len(t, rows[0], 3, "only id, name, and location may be exposed publicly")
+}
+
 // PUT /permissions/{username} 不带 scopes（或为 null）表示"清空权限"，不能被 hub 当成"不限制"。
 func TestEditPermissionNullScopesRevokesLiveSubscriptions(t *testing.T) {
 	const username = "sec_scopes"

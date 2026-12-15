@@ -96,6 +96,7 @@ func setupRouter() http.Handler {
 	handle(http.MethodGet, "/status/intervals", ListStatusIntervals, authMW...)
 
 	// Station, device, item, and camera routes.
+	handle(http.MethodGet, "/stations/public", ListPublicStations)
 	handle(http.MethodGet, "/stations", ListStations, authMW...)
 	handle(http.MethodPost, "/stations", CreateStation, adminMW...)
 	handle(http.MethodPut, "/stations/{station_id}", UpdateStation, adminMW...)

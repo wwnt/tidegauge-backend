@@ -59,6 +59,24 @@ func (s *dbSuite) TestGetStations() {
 	s.ElementsMatch([]Station{station1, upstream1Station1}, got)
 }
 
+func (s *dbSuite) TestGetPublicStations() {
+	got, err := GetPublicStations()
+	s.Require().NoError(err)
+	s.ElementsMatch([]PublicStation{
+		{Id: station1.Id, Name: station1.Name, Location: station1.Location},
+		{Id: upstream1Station1.Id, Name: upstream1Station1.Name, Location: upstream1Station1.Location},
+	}, got)
+
+	_, err = DelLocalStation(station1.Id)
+	s.Require().NoError(err)
+
+	afterDelete, err := GetPublicStations()
+	s.Require().NoError(err)
+	s.Equal([]PublicStation{
+		{Id: upstream1Station1.Id, Name: upstream1Station1.Name, Location: upstream1Station1.Location},
+	}, afterDelete)
+}
+
 func (s *dbSuite) TestGetStationsFullInfo() {
 	got, err := GetStationsFullInfo()
 	s.Require().NoError(err)

@@ -24,6 +24,13 @@ type Station struct {
 	Upstream        bool            `json:"upstream"`
 }
 
+// PublicStation contains only non-sensitive station metadata safe for unauthenticated callers.
+type PublicStation struct {
+	Id       uuid.UUID       `json:"id"`
+	Name     string          `json:"name"`
+	Location json.RawMessage `json:"location"`
+}
+
 // ErrStationIdentifierExists indicates that a non-deleted local station already uses identifier.
 var ErrStationIdentifierExists = errors.New("already has the same identifier")
 
@@ -52,6 +59,12 @@ func GetStations() ([]Station, error) {
 	return queryAll(TideDB, func(rows *sql.Rows, s *Station) error {
 		return rows.Scan(&s.Id, &s.Identifier, &s.Name, &s.IpAddr, &s.Location, &s.Partner, &s.Cameras, &s.Status, &s.StatusChangedAt, &s.Upstream)
 	}, `select id, identifier, name, ip_addr, location, partner, cameras, status, status_changed_at, upstream from stations where deleted_at is null`)
+}
+
+func GetPublicStations() ([]PublicStation, error) {
+	return queryAll(TideDB, func(rows *sql.Rows, s *PublicStation) error {
+		return rows.Scan(&s.Id, &s.Name, &s.Location)
+	}, `select id, name, location from stations where deleted_at is null order by name, id`)
 }
 
 func GetStationByID(id uuid.UUID) (Station, error) {
