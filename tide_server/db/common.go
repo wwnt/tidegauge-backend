@@ -44,6 +44,10 @@ func Init() {
 		slog.Error("Failed to ensure sync_state", "error", err)
 		os.Exit(1)
 	}
+	if err := EnsureUpstreamSyncScopes(); err != nil {
+		slog.Error("Failed to ensure upstream_sync_scopes", "error", err)
+		os.Exit(1)
+	}
 	if err := setAllDisconnected(); err != nil {
 		slog.Error("Failed to set all stations disconnected", "error", err)
 		os.Exit(1)

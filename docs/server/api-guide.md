@@ -113,5 +113,8 @@ On Raspberry Pi stations with `vcgencmd`, CPU temperature appears as an item und
 - `GET /ws/global`: pushes live status change frames `{"type": "StatusEvent", "body": {"seq", "station_id", "identifier", "item_name", "status", "detail", "changed_at"}}` and silent refresh signals `{"type": "Resync"}` after upstream config changes or historical status catch-up completes.
 - `GET /ws/data`: accepts subscription maps `{station_id: [item_name, ...]}` and streams live readings.
 
-### 8. Server-to-Server Compatibility Routes
+### 8. Server-to-Server Relay & Compatibility Routes
+- `GET /relay/config` (auth): pure metadata & sequence watermark snapshot filtered by caller permissions (strict CQRS, no live status).
+- `GET /relay/feed` (auth): long-poll binary incremental stream (`data_after`, `status_after`, `cfg_ver`, `wait`, `limit`).
+- `POST /relay/backfill` (auth): stateless, index-backed binary pagination for historical `status` or `data` of newly authorized `(station_id, item_name)` targets (enforces permissions with `403` on unauthorized targets and `tide.data_delay_sec` on `data`).
 - `POST /login` (form-urlencoded) and `GET /cameraLatestSnapshot` (`station_id`, `name`, `after` query params) are retained for upstream/downstream `tide_server` relay interoperability alongside `/sync/*` and `/relay/*`.

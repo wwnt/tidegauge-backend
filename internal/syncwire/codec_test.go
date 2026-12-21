@@ -143,4 +143,49 @@ func TestCodecRejectsInvalidPayloads(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, gotFeed.DataHasMore)
 	require.True(t, gotFeed.StatusHasMore)
+
+	_, err = EncodeRelayBackfill(RelayBackfill{CompletedCount: -1})
+	require.Error(t, err)
+	_, err = DecodeRelayBackfill([]byte{1, 0})
+	require.Error(t, err)
+	bfRaw, err := EncodeRelayBackfill(RelayBackfill{LogID: uuid.New()})
+	require.NoError(t, err)
+	badBF := append([]byte(nil), bfRaw...)
+	badBF[17] = 0x04
+	_, err = DecodeRelayBackfill(badBF)
+	require.Error(t, err)
+	_, err = DecodeRelayBackfill(append(bfRaw, 0))
+	require.Error(t, err)
+}
+
+func TestRelayBackfillRoundTrip(t *testing.T) {
+	st1 := uuid.New()
+	st2 := uuid.New()
+	want := RelayBackfill{
+		LogID:          uuid.New(),
+		CompletedCount: 2,
+		HasMore:        true,
+		HasNextCursor:  true,
+		NextAfterMicro: 1700000060123456,
+		NextAfterSeq:   4201,
+		Columns: []DataColumn{
+			{
+				StationID:  st1,
+				ItemName:   "water_conductivity",
+				Timestamps: []int64{1700000000000, 1700000060000},
+				Values:     []float64{41.2, 42.8},
+			},
+		},
+		StatusEvents: []StatusEvent{
+			{StationID: st1, ItemName: "", ChangedAt: 1700000000000, Status: "Normal", Detail: ""},
+			{StationID: st2, ItemName: "water_conductivity", ChangedAt: 1700000060123, Status: "Abnormal", Detail: "timeout"},
+		},
+	}
+
+	raw, err := EncodeRelayBackfill(want)
+	require.NoError(t, err)
+
+	got, err := DecodeRelayBackfill(raw)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }

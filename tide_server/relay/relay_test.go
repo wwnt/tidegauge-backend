@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tide/internal/common"
+	"tide/internal/custype"
 	"tide/internal/syncwire"
 	"tide/internal/upstreamauth"
 	"tide/tide_server/auth"
@@ -312,35 +313,46 @@ func TestRelayDownstreamSyncAnd404Fallback(t *testing.T) {
 			Available: common.UUIDStringsMap{stID: {"water_level"}},
 		})
 	})
+	muxUp.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		resp := syncwire.RelayBackfill{
+			LogID:          upstreamLogID,
+			CompletedCount: len(req.Targets),
+		}
+		switch req.Kind {
+		case syncwire.BackfillKindStatus:
+			resp.StatusEvents = []syncwire.StatusEvent{{
+				StationID: stID,
+				ItemName:  "water_level",
+				ChangedAt: 2000,
+				Status:    common.Normal,
+			}}
+		case syncwire.BackfillKindData:
+			resp.Columns = []syncwire.DataColumn{{
+				StationID:  stID,
+				ItemName:   "water_level",
+				Timestamps: []int64{2000, 3000},
+				Values:     []float64{1.1, 1.2},
+			}}
+		}
+		b, err := syncwire.EncodeRelayBackfill(resp)
+		require.NoError(t, err)
+		_, _ = w.Write(b)
+	})
 	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		after, _ := strconv.ParseInt(r.URL.Query().Get("data_after"), 10, 64)
-		if after == 0 {
-			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
-				LogID:         upstreamLogID,
-				ConfigVersion: 1,
-				NextDataSeq:   10,
-				NextStatusSeq: 1,
-				Columns: []syncwire.DataColumn{{
-					StationID:  stID,
-					ItemName:   "water_level",
-					Timestamps: []int64{2000, 3000},
-					Values:     []float64{1.1, 1.2},
-				}},
-				StatusEvents: []syncwire.StatusEvent{{
-					StationID: stID,
-					ItemName:  "water_level",
-					ChangedAt: 2000,
-					Status:    common.Normal,
-				}},
+		require.Equal(t, int64(10), after)
+		// Wait until interleaved data backfill has finished before cancelling on steady-state poll.
+		if r.URL.Query().Get("wait") == "0" {
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 10, NextStatusSeq: 1,
 			})
-			require.NoError(t, err)
 			_, _ = w.Write(b)
 			return
 		}
-		// Cancel downstream after verifying second poll sends updated data_after=10.
-		require.Equal(t, int64(10), after)
 		cancel()
 		b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
 			LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 10, NextStatusSeq: 1,
@@ -398,8 +410,13 @@ func TestRelayReconnectMultiPageCatchupAndLiveTransition(t *testing.T) {
 	upstreamLogID := uuid.New()
 	stID := uuid.New()
 
-	// Pre-seed cursor to simulate a downstream reconnecting after a prolonged outage.
+	// Pre-seed cursor and synced scopes to simulate a previously synced downstream reconnecting
+	// after a prolonged outage.
 	require.NoError(t, db.SetUpstreamCursor(up.Id, upstreamLogID, 100, 10))
+	require.NoError(t, db.SeedUpstreamSyncScopes(up.Id, []db.UpstreamScopeTarget{
+		{StationID: stID, ItemName: ""},
+		{StationID: stID, ItemName: "water_conductivity"},
+	}, true, true))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -631,28 +648,26 @@ func TestRelayColdStartDecouplesDataAndStatusCursors(t *testing.T) {
 			Available: common.UUIDStringsMap{stID: {"water_level"}},
 		})
 	})
+	muxUp.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		require.Equal(t, syncwire.BackfillKindStatus, req.Kind, "cold start with BackfillFromZero=false must only backfill status")
+		b, err := syncwire.EncodeRelayBackfill(syncwire.RelayBackfill{
+			LogID:          upstreamLogID,
+			CompletedCount: len(req.Targets),
+			StatusEvents: []syncwire.StatusEvent{
+				{StationID: stID, ItemName: "", ChangedAt: 1000, Status: common.Normal},
+				{StationID: stID, ItemName: "water_level", ChangedAt: 1000, Status: common.Normal},
+			},
+		})
+		require.NoError(t, err)
+		_, _ = w.Write(b)
+	})
 	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
 		dataAfter, _ := strconv.ParseInt(r.URL.Query().Get("data_after"), 10, 64)
 		statusAfter, _ := strconv.ParseInt(r.URL.Query().Get("status_after"), 10, 64)
 		require.EqualValues(t, 999999, dataAfter, "cold start must skip historical item_data")
-		if statusAfter == 0 {
-			b, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
-				LogID:         upstreamLogID,
-				ConfigVersion: 1,
-				NextDataSeq:   999999,
-				NextStatusSeq: 50,
-				DataHasMore:   false,
-				StatusHasMore: false,
-				StatusEvents: []syncwire.StatusEvent{
-					{StationID: stID, ItemName: "", ChangedAt: 1000, Status: common.Normal},
-					{StationID: stID, ItemName: "water_level", ChangedAt: 1000, Status: common.Normal},
-				},
-			})
-			require.NoError(t, err)
-			_, _ = w.Write(b)
-			return
-		}
-		require.EqualValues(t, 50, statusAfter)
+		require.EqualValues(t, 50, statusAfter, "cold start feed resumes from latest status seq after scoped backfill")
 		cancel()
 		b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
 			LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 999999, NextStatusSeq: 50,
@@ -688,4 +703,689 @@ func TestRelayColdStartDecouplesDataAndStatusCursors(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, common.Normal, st.Status)
 	require.EqualValues(t, 1000, st.StatusChangedAt)
+}
+
+// Exercises POST /relay/backfill end-to-end against real Postgres permissions, keyset pagination,
+// and data_delay_sec enforcement.
+func TestRelayBackfillHandlerEndToEnd(t *testing.T) {
+	resetRelayTestDB(t)
+
+	st := db.Station{Identifier: "bf_st", Name: "Backfill St", Cameras: json.RawMessage(`[]`)}
+	require.NoError(t, db.EditStation(&st))
+	require.NoError(t, db.EditDevice(db.Device{StationId: st.Id, Name: "dev1"}))
+	require.NoError(t, db.EditItem(db.Item{StationId: st.Id, Name: "cond", Type: "conductivity", DeviceName: "dev1"}))
+	require.NoError(t, db.EditItem(db.Item{StationId: st.Id, Name: "secret", Type: "air_temp", DeviceName: "dev1"}))
+
+	permStore := permission.NewPostgres(db.TideDB)
+	const relayUser = "bf_relay_user"
+	_, err := db.TideDB.Exec(`delete from users where username=$1`, relayUser)
+	require.NoError(t, err)
+	_, err = db.TideDB.Exec(`insert into users(username, role) values ($1, $2)`, relayUser, auth.NormalUser)
+	require.NoError(t, err)
+	require.NoError(t, permStore.EditPermission(relayUser, map[uuid.UUID][]string{
+		st.Id: {"cond"},
+	}))
+
+	fresh := time.Now().UTC().Truncate(time.Millisecond)
+	_, err = db.Ingest(
+		[]db.IngestPoint{
+			{StationID: st.Id, ItemName: "cond", RecordedAt: time.UnixMilli(10000), Value: 40.1},
+			{StationID: st.Id, ItemName: "cond", RecordedAt: time.UnixMilli(20000), Value: 40.2},
+			{StationID: st.Id, ItemName: "cond", RecordedAt: fresh, Value: 99.9},
+			{StationID: st.Id, ItemName: "secret", RecordedAt: time.UnixMilli(10000), Value: 1.0},
+		},
+		[]db.IngestStatusEvent{
+			{StationID: st.Id, ItemName: "", ChangedAt: time.UnixMilli(5000), Status: common.Normal},
+			{StationID: st.Id, ItemName: "cond", ChangedAt: time.UnixMilli(10000), Status: common.Abnormal, Detail: "init"},
+			{StationID: st.Id, ItemName: "cond", ChangedAt: time.UnixMilli(20000), Status: common.Normal, Detail: "ok"},
+		},
+		nil, nil,
+	)
+	require.NoError(t, err)
+
+	srv := &relay.Server{
+		Auth: relay.AuthDeps{
+			Permission:          permStore,
+			UsernameFromRequest: func(r *http.Request) string { return r.Header.Get("X-Test-User") },
+			RoleFromRequest:     func(r *http.Request) int { return auth.NormalUser },
+		},
+		DataDelaySec: func() time.Duration { return time.Hour },
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+syncwire.RelayBackfillPath, srv.BackfillHandler)
+	httpSrv := httptest.NewServer(mux)
+	defer httpSrv.Close()
+
+	doBackfill := func(reqBody syncwire.RelayBackfillRequest) (*http.Response, []byte) {
+		rawReq, mErr := json.Marshal(reqBody)
+		require.NoError(t, mErr)
+		req, rErr := http.NewRequest(http.MethodPost, httpSrv.URL+syncwire.RelayBackfillPath, io.NopCloser(jsonReader(rawReq)))
+		require.NoError(t, rErr)
+		req.Header.Set("X-Test-User", relayUser)
+		resp, dErr := http.DefaultClient.Do(req)
+		require.NoError(t, dErr)
+		body, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, rErr)
+		return resp, body
+	}
+
+	// 1. Unauthorized target is rejected with 403 Forbidden.
+	resp403, _ := doBackfill(syncwire.RelayBackfillRequest{
+		Kind:    syncwire.BackfillKindStatus,
+		Targets: []syncwire.BackfillTarget{{StationID: st.Id, ItemName: "secret"}},
+	})
+	require.Equal(t, http.StatusForbidden, resp403.StatusCode)
+
+	// 2. Permitted status targets paginate cleanly with limit=2 across station + item targets.
+	targets := []syncwire.BackfillTarget{
+		{StationID: st.Id, ItemName: ""},
+		{StationID: st.Id, ItemName: "cond"},
+	}
+	resp1, raw1 := doBackfill(syncwire.RelayBackfillRequest{
+		Kind:    syncwire.BackfillKindStatus,
+		Targets: targets,
+		Limit:   2,
+	})
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
+	bf1, err := syncwire.DecodeRelayBackfill(raw1)
+	require.NoError(t, err)
+	require.Equal(t, 1, bf1.CompletedCount)
+	require.True(t, bf1.HasMore)
+	require.True(t, bf1.HasNextCursor)
+	require.Len(t, bf1.StatusEvents, 2)
+
+	resp2, raw2 := doBackfill(syncwire.RelayBackfillRequest{
+		Kind:       syncwire.BackfillKindStatus,
+		Targets:    targets[bf1.CompletedCount:],
+		HasAfter:   true,
+		AfterMicro: bf1.NextAfterMicro,
+		AfterSeq:   bf1.NextAfterSeq,
+		Limit:      2,
+	})
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	bf2, err := syncwire.DecodeRelayBackfill(raw2)
+	require.NoError(t, err)
+	require.Equal(t, 1, bf2.CompletedCount)
+	require.False(t, bf2.HasMore)
+	require.Len(t, bf2.StatusEvents, 1)
+	require.Equal(t, common.Normal, bf2.StatusEvents[0].Status)
+
+	// 3. Permitted data target enforces DataDelaySec cutoff (fresh point excluded).
+	respData, rawData := doBackfill(syncwire.RelayBackfillRequest{
+		Kind:    syncwire.BackfillKindData,
+		Targets: []syncwire.BackfillTarget{{StationID: st.Id, ItemName: "cond"}},
+		Limit:   10,
+	})
+	require.Equal(t, http.StatusOK, respData.StatusCode)
+	bfData, err := syncwire.DecodeRelayBackfill(rawData)
+	require.NoError(t, err)
+	require.Equal(t, 1, bfData.CompletedCount)
+	require.False(t, bfData.HasMore)
+	require.Len(t, bfData.Columns, 1)
+	require.Equal(t, []float64{40.1, 40.2}, bfData.Columns[0].Values)
+}
+
+func jsonReader(b []byte) io.Reader {
+	return &byteSliceReader{b: b}
+}
+
+type byteSliceReader struct {
+	b []byte
+	i int
+}
+
+func (r *byteSliceReader) Read(p []byte) (int, error) {
+	if r.i >= len(r.b) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.i:])
+	r.i += n
+	return n, nil
+}
+
+// Reproduces the Figueira da Foz dynamic permission expansion bug:
+//   - Downstream initially syncs station1 and advances global cursors past all of station2's history.
+//   - Downstream already holds a stale historical Abnormal event for station2/water_conductivity.
+//   - Upstream expands permissions (config_version 1 -> 2) to include station2/water_conductivity
+//     whose real Normal transition and historical readings sit behind the global cursors.
+//   - Downstream must immediately backfill station2's status_events (healing items.status,
+//     stations.status, and QueryStatusIntervals to 100% Normal + emitting one Resync), and
+//     interleave station2's historical item_data backfill without stalling live station1 data.
+func TestRelayDynamicPermissionExpansionBackfillsStatusAndData(t *testing.T) {
+	resetRelayTestDB(t)
+
+	up := db.Upstream{Username: "jxu", Password: "p", Url: "http://127.0.0.1:1"}
+	require.NoError(t, db.EditUpstream(&up))
+
+	upstreamLogID := uuid.New()
+	st1ID := uuid.New()
+	st2ID := uuid.New()
+
+	// Seed a stale legacy Abnormal status event for station2/water_conductivity (like cloned 2022 lab history).
+	_, err := db.SyncStation(up.Id, db.Station{Id: st2ID, Identifier: "station2", Name: "Figueira"})
+	require.NoError(t, err)
+	_, err = db.Ingest(nil, []db.IngestStatusEvent{{
+		StationID: st2ID,
+		ItemName:  "water_conductivity",
+		ChangedAt: time.UnixMilli(1000),
+		Status:    common.Abnormal,
+		Detail:    "stale-2022",
+	}}, nil, nil)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		cfgVer         int64 = 1
+		st2Permitted         = false
+		feedCalls            = 0
+		dataPages            = 0
+		liveSent             = false
+		backfillCalled       = 0
+	)
+
+	notifier := &fakeDownstreamNotifier{}
+	editLock := &sync.Mutex{}
+
+	muxUp := http.NewServeMux()
+	muxUp.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		stations := []relay.ConfigStation{{
+			Id:         st1ID,
+			Identifier: "station1",
+			Name:       "Santa Maria",
+			Cameras:    json.RawMessage(`[]`),
+			Devices:    []db.Device{{StationId: st1ID, Name: "d1", Specs: json.RawMessage(`null`)}},
+			Items:      []relay.ConfigItem{{StationId: st1ID, Name: "water_level", Type: "water_level", DeviceName: "d1"}},
+		}}
+		avail := common.UUIDStringsMap{st1ID: {"water_level"}}
+		if st2Permitted {
+			stations = append(stations, relay.ConfigStation{
+				Id:         st2ID,
+				Identifier: "station2",
+				Name:       "Figueira",
+				Cameras:    json.RawMessage(`[]`),
+				Devices:    []db.Device{{StationId: st2ID, Name: "d2", Specs: json.RawMessage(`null`)}},
+				Items:      []relay.ConfigItem{{StationId: st2ID, Name: "water_conductivity", Type: "conductivity", DeviceName: "d2"}},
+			})
+			avail[st2ID] = []string{"water_conductivity"}
+		}
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   cfgVer,
+			LatestDataSeq:   5000,
+			LatestStatusSeq: 500,
+			Stations:        stations,
+			Available:       avail,
+		})
+	})
+	muxUp.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		backfillCalled++
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		resp := syncwire.RelayBackfill{LogID: upstreamLogID}
+		switch req.Kind {
+		case syncwire.BackfillKindStatus:
+			resp.CompletedCount = len(req.Targets)
+			for _, tgt := range req.Targets {
+				switch {
+				case tgt.StationID == st1ID && tgt.ItemName == "":
+					resp.StatusEvents = append(resp.StatusEvents, syncwire.StatusEvent{
+						StationID: st1ID, ItemName: "", ChangedAt: 1000, Status: common.Normal,
+					})
+				case tgt.StationID == st1ID && tgt.ItemName == "water_level":
+					resp.StatusEvents = append(resp.StatusEvents, syncwire.StatusEvent{
+						StationID: st1ID, ItemName: "water_level", ChangedAt: 1000, Status: common.Normal,
+					})
+				case tgt.StationID == st2ID && tgt.ItemName == "":
+					resp.StatusEvents = append(resp.StatusEvents, syncwire.StatusEvent{
+						StationID: st2ID, ItemName: "", ChangedAt: 4000, Status: common.Normal,
+					})
+				case tgt.StationID == st2ID && tgt.ItemName == "water_conductivity":
+					// Real status history that happened BEFORE global status_cursor=500.
+					resp.StatusEvents = append(resp.StatusEvents,
+						syncwire.StatusEvent{StationID: st2ID, ItemName: "water_conductivity", ChangedAt: 3000, Status: common.Abnormal, Detail: "maintenance"},
+						syncwire.StatusEvent{StationID: st2ID, ItemName: "water_conductivity", ChangedAt: 5000, Status: common.Normal, Detail: "recovered"},
+					)
+				}
+			}
+		case syncwire.BackfillKindData:
+			// Deliver 2 pages of historical data for station2/water_conductivity to verify interleaving.
+			require.Len(t, req.Targets, 1)
+			require.Equal(t, st2ID, req.Targets[0].StationID)
+			require.Equal(t, "water_conductivity", req.Targets[0].ItemName)
+			dataPages++
+			if dataPages == 1 {
+				require.False(t, req.HasAfter)
+				resp.CompletedCount = 0
+				resp.HasMore = true
+				resp.HasNextCursor = true
+				resp.NextAfterMicro = 6000 * 1000
+				resp.Columns = []syncwire.DataColumn{{
+					StationID:  st2ID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{5000, 6000},
+					Values:     []float64{41.0, 42.0},
+				}}
+			} else {
+				require.True(t, req.HasAfter)
+				require.EqualValues(t, 6000*1000, req.AfterMicro)
+				resp.CompletedCount = 1
+				resp.HasMore = false
+				resp.Columns = []syncwire.DataColumn{{
+					StationID:  st2ID,
+					ItemName:   "water_conductivity",
+					Timestamps: []int64{7000},
+					Values:     []float64{43.0},
+				}}
+			}
+		}
+		b, encErr := syncwire.EncodeRelayBackfill(resp)
+		require.NoError(t, encErr)
+		_, _ = w.Write(b)
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		feedCalls++
+		switch feedCalls {
+		case 1:
+			// Permission expands while connected! Global cursors advance past station2's old events.
+			st2Permitted = true
+			cfgVer = 2
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   5001,
+				NextStatusSeq: 501,
+			})
+			_, _ = w.Write(b)
+		case 2:
+			// Interleaved non-blocking live feed poll right after page 1 of station2 data backfill!
+			require.Equal(t, "0", r.URL.Query().Get("wait"), "interleaved feed poll must be non-blocking during data backfill")
+			liveSent = true
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   5002,
+				NextStatusSeq: 501,
+				Columns: []syncwire.DataColumn{{
+					StationID:  st1ID,
+					ItemName:   "water_level",
+					Timestamps: []int64{9000},
+					Values:     []float64{2.5},
+				}},
+			})
+			_, _ = w.Write(b)
+		default:
+			// Wait until data backfill completes (wait returns to >0) then stop.
+			if r.URL.Query().Get("wait") != "0" {
+				cancel()
+			}
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID:         upstreamLogID,
+				ConfigVersion: 2,
+				NextDataSeq:   5002,
+				NextStatusSeq: 501,
+			})
+			_, _ = w.Write(b)
+		}
+	})
+
+	srvUp := httptest.NewServer(muxUp)
+	defer srvUp.Close()
+
+	authUp, err := upstreamauth.NewClient(upstreamauth.Config{
+		BaseURL: srvUp.URL, Username: "jxu", Password: "p", LoginPath: "/login", LoginTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	err = relay.RunDownstreamSync(ctx, relay.DownstreamConfig{
+		UpstreamID:        up.Id,
+		BaseURL:           srvUp.URL,
+		AuthClient:        authUp,
+		EditLock:          editLock,
+		Notifier:          notifier,
+		BackfillFromZero:  false,
+		BackfillDataLimit: 2,
+		FeedWaitSec:       1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, liveSent)
+	require.GreaterOrEqual(t, backfillCalled, 4)
+
+	// 1. station2 and water_conductivity current statuses are healed to Normal (not stuck on stale-2022 Abnormal!).
+	st2, err := db.GetStationByID(st2ID)
+	require.NoError(t, err)
+	require.Equal(t, common.Normal, st2.Status)
+	require.EqualValues(t, 4000, st2.StatusChangedAt)
+
+	items, err := db.GetItems(st2ID)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Equal(t, common.Normal, items[0].Status)
+	require.EqualValues(t, 5000, items[0].StatusChangedAt)
+
+	// 2. QueryStatusIntervals over [6000, 10000] reports a single 100% Normal interval (NOT Abnormal!).
+	intervals, err := db.QueryStatusIntervals(st2ID, "water_conductivity", custype.UnixMs(6000), custype.UnixMs(10000))
+	require.NoError(t, err)
+	require.Len(t, intervals, 1)
+	require.Equal(t, common.Normal, intervals[0].Status)
+	require.EqualValues(t, 6000, intervals[0].StartedAt)
+	require.EqualValues(t, 10000, intervals[0].EndedAt)
+
+	// 3. Historical item_data for station2 was backfilled (classified as backfill), while station1 live point stayed live.
+	his, err := db.GetDataHistory(st2ID, "water_conductivity", 0, 20000)
+	require.NoError(t, err)
+	require.Equal(t, []common.DataTimeStruct{
+		{Value: 41.0, Millisecond: 5000},
+		{Value: 42.0, Millisecond: 6000},
+		{Value: 43.0, Millisecond: 7000},
+	}, his)
+	require.Equal(t, 3, notifier.backfillDataCount)
+	require.Equal(t, 1, notifier.liveDataCount)
+	require.Equal(t, 2, notifier.catchupDoneCalls) // 1 for cold-start st1, 1 for newly granted st2
+
+	// 4. upstream_sync_scopes ledger records all 4 targets as completely synced.
+	scopes, err := db.GetUpstreamSyncScopes(up.Id)
+	require.NoError(t, err)
+	require.Equal(t, map[db.UpstreamScopeTarget]db.UpstreamScopeState{
+		{StationID: st1ID, ItemName: ""}:                   {StatusSynced: true, DataSynced: true},
+		{StationID: st1ID, ItemName: "water_level"}:        {StatusSynced: true, DataSynced: true},
+		{StationID: st2ID, ItemName: ""}:                   {StatusSynced: true, DataSynced: true},
+		{StationID: st2ID, ItemName: "water_conductivity"}: {StatusSynced: true, DataSynced: true},
+	}, scopes)
+}
+
+// Verifies that revoking an item removes it from upstream_sync_scopes so a later re-grant
+// automatically re-backfills any status_events and item_data missed while revoked.
+func TestRelayPermissionRevokeAndRegrantRebackfills(t *testing.T) {
+	resetRelayTestDB(t)
+
+	up := db.Upstream{Username: "jxu", Password: "p", Url: "http://127.0.0.1:1"}
+	require.NoError(t, db.EditUpstream(&up))
+
+	upstreamLogID := uuid.New()
+	stID := uuid.New()
+
+	// Start with itemA + itemB already synced at seq 100/20.
+	require.NoError(t, db.SetUpstreamCursor(up.Id, upstreamLogID, 100, 20))
+	require.NoError(t, db.SeedUpstreamSyncScopes(up.Id, []db.UpstreamScopeTarget{
+		{StationID: stID, ItemName: ""},
+		{StationID: stID, ItemName: "itemA"},
+		{StationID: stID, ItemName: "itemB"},
+	}, true, true))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu          sync.Mutex
+		cfgVer      int64 = 1
+		hasItemA          = true
+		feedCalls         = 0
+		rebackfills       = 0
+	)
+
+	muxUp := http.NewServeMux()
+	muxUp.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		items := []relay.ConfigItem{{StationId: stID, Name: "itemB", Type: "t", DeviceName: "d1"}}
+		avail := []string{"itemB"}
+		if hasItemA {
+			items = append(items, relay.ConfigItem{StationId: stID, Name: "itemA", Type: "t", DeviceName: "d1"})
+			avail = append(avail, "itemA")
+		}
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   cfgVer,
+			LatestDataSeq:   100,
+			LatestStatusSeq: 20,
+			Stations: []relay.ConfigStation{{
+				Id:         stID,
+				Identifier: "st",
+				Name:       "St",
+				Cameras:    json.RawMessage(`[]`),
+				Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+				Items:      items,
+			}},
+			Available: common.UUIDStringsMap{stID: avail},
+		})
+	})
+	muxUp.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		rebackfills++
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		require.Equal(t, []syncwire.BackfillTarget{{StationID: stID, ItemName: "itemA"}}, req.Targets)
+
+		resp := syncwire.RelayBackfill{LogID: upstreamLogID, CompletedCount: 1}
+		if req.Kind == syncwire.BackfillKindStatus {
+			resp.StatusEvents = []syncwire.StatusEvent{{
+				StationID: stID, ItemName: "itemA", ChangedAt: 8000, Status: common.Normal, Detail: "regranted",
+			}}
+		} else {
+			resp.Columns = []syncwire.DataColumn{{
+				StationID: stID, ItemName: "itemA", Timestamps: []int64{8000}, Values: []float64{7.7},
+			}}
+		}
+		b, err := syncwire.EncodeRelayBackfill(resp)
+		require.NoError(t, err)
+		_, _ = w.Write(b)
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		feedCalls++
+		switch feedCalls {
+		case 1:
+			// Step 1: revoke itemA while cursors advance.
+			hasItemA = false
+			cfgVer = 2
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 2, NextDataSeq: 120, NextStatusSeq: 25,
+			})
+			_, _ = w.Write(b)
+		case 2:
+			// Step 2: verify itemA was removed from upstream_sync_scopes, then re-grant itemA!
+			scopes, sErr := db.GetUpstreamSyncScopes(up.Id)
+			require.NoError(t, sErr)
+			_, stillPresent := scopes[db.UpstreamScopeTarget{StationID: stID, ItemName: "itemA"}]
+			require.False(t, stillPresent, "revoked item must be removed from upstream_sync_scopes")
+
+			hasItemA = true
+			cfgVer = 3
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 3, NextDataSeq: 130, NextStatusSeq: 30,
+			})
+			_, _ = w.Write(b)
+		default:
+			if r.URL.Query().Get("wait") != "0" {
+				cancel()
+			}
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 3, NextDataSeq: 130, NextStatusSeq: 30,
+			})
+			_, _ = w.Write(b)
+		}
+	})
+
+	srvUp := httptest.NewServer(muxUp)
+	defer srvUp.Close()
+
+	authUp, err := upstreamauth.NewClient(upstreamauth.Config{
+		BaseURL: srvUp.URL, Username: "jxu", Password: "p", LoginPath: "/login", LoginTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	err = relay.RunDownstreamSync(ctx, relay.DownstreamConfig{
+		UpstreamID:  up.Id,
+		BaseURL:     srvUp.URL,
+		AuthClient:  authUp,
+		EditLock:    &sync.Mutex{},
+		FeedWaitSec: 1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, rebackfills, "re-granted item must backfill both status and data")
+
+	his, err := db.GetDataHistory(stID, "itemA", 0, 20000)
+	require.NoError(t, err)
+	require.Equal(t, []common.DataTimeStruct{{Value: 7.7, Millisecond: 8000}}, his)
+
+	items, err := db.GetItems(stID)
+	require.NoError(t, err)
+	var gotA db.Item
+	for _, it := range items {
+		if it.Name == "itemA" {
+			gotA = it
+		}
+	}
+	require.Equal(t, common.Normal, gotA.Status)
+	require.EqualValues(t, 8000, gotA.StatusChangedAt)
+}
+
+// Verifies two reconnect edge cases:
+//  1. Upgrading an existing v2 downstream (empty upstream_sync_scopes, pre-existing station1) heals
+//     station1's status without re-pulling station1's historical item_data, while a brand-new station2
+//     granted while offline backfills BOTH status and item_data.
+//  2. A 403 Forbidden during backfill (concurrent permission revoke race) triggers a clean config
+//     refresh and recovery without failing the sync session.
+func TestRelayUpgradeOfflineExpansionAnd403Recovery(t *testing.T) {
+	resetRelayTestDB(t)
+
+	up := db.Upstream{Username: "jxu", Password: "p", Url: "http://127.0.0.1:1"}
+	require.NoError(t, db.EditUpstream(&up))
+
+	upstreamLogID := uuid.New()
+	st1ID := uuid.New()
+	st2ID := uuid.New()
+
+	// Pre-seed existing v2 cursor + existing station1 in upstream_stations, with EMPTY upstream_sync_scopes.
+	require.NoError(t, db.SetUpstreamCursor(up.Id, upstreamLogID, 5000, 500))
+	_, err := db.SyncStation(up.Id, db.Station{Id: st1ID, Identifier: "st1", Name: "Existing"})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		cfgVer          int64 = 1
+		includeTempItem       = true
+		rejectedOnce          = false
+		dataBackfilled  []syncwire.BackfillTarget
+	)
+
+	muxUp := http.NewServeMux()
+	muxUp.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		st2Items := []relay.ConfigItem{{StationId: st2ID, Name: "cond", Type: "conductivity", DeviceName: "d2"}}
+		st2Avail := []string{"cond"}
+		if includeTempItem {
+			st2Items = append(st2Items, relay.ConfigItem{StationId: st2ID, Name: "revoked_midflight", Type: "t", DeviceName: "d2"})
+			st2Avail = append(st2Avail, "revoked_midflight")
+		}
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   cfgVer,
+			LatestDataSeq:   5000,
+			LatestStatusSeq: 500,
+			Stations: []relay.ConfigStation{
+				{
+					Id: st1ID, Identifier: "st1", Name: "Existing", Cameras: json.RawMessage(`[]`),
+					Devices: []db.Device{{StationId: st1ID, Name: "d1", Specs: json.RawMessage(`null`)}},
+					Items:   []relay.ConfigItem{{StationId: st1ID, Name: "wl", Type: "water_level", DeviceName: "d1"}},
+				},
+				{
+					Id: st2ID, Identifier: "st2", Name: "NewOffline", Cameras: json.RawMessage(`[]`),
+					Devices: []db.Device{{StationId: st2ID, Name: "d2", Specs: json.RawMessage(`null`)}},
+					Items:   st2Items,
+				},
+			},
+			Available: common.UUIDStringsMap{st1ID: {"wl"}, st2ID: st2Avail},
+		})
+	})
+	muxUp.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		// Simulate concurrent revoke on first status backfill attempt -> 403!
+		if req.Kind == syncwire.BackfillKindStatus && !rejectedOnce {
+			rejectedOnce = true
+			includeTempItem = false
+			cfgVer = 2
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
+		resp := syncwire.RelayBackfill{LogID: upstreamLogID, CompletedCount: len(req.Targets)}
+		if req.Kind == syncwire.BackfillKindStatus {
+			resp.StatusEvents = []syncwire.StatusEvent{
+				{StationID: st1ID, ItemName: "wl", ChangedAt: 2000, Status: common.Normal},
+				{StationID: st2ID, ItemName: "cond", ChangedAt: 3000, Status: common.Normal},
+			}
+		} else {
+			dataBackfilled = append(dataBackfilled, req.Targets...)
+			resp.Columns = []syncwire.DataColumn{{
+				StationID: st2ID, ItemName: "cond", Timestamps: []int64{3000}, Values: []float64{33.3},
+			}}
+		}
+		b, encErr := syncwire.EncodeRelayBackfill(resp)
+		require.NoError(t, encErr)
+		_, _ = w.Write(b)
+	})
+	muxUp.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("wait") != "0" {
+			cancel()
+		}
+		b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+			LogID: upstreamLogID, ConfigVersion: 2, NextDataSeq: 5000, NextStatusSeq: 500,
+		})
+		_, _ = w.Write(b)
+	})
+
+	srvUp := httptest.NewServer(muxUp)
+	defer srvUp.Close()
+
+	authUp, err := upstreamauth.NewClient(upstreamauth.Config{
+		BaseURL: srvUp.URL, Username: "jxu", Password: "p", LoginPath: "/login", LoginTimeout: time.Second,
+	})
+	require.NoError(t, err)
+
+	err = relay.RunDownstreamSync(ctx, relay.DownstreamConfig{
+		UpstreamID:  up.Id,
+		BaseURL:     srvUp.URL,
+		AuthClient:  authUp,
+		EditLock:    &sync.Mutex{},
+		FeedWaitSec: 1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, rejectedOnce)
+
+	// Existing station1 did NOT re-pull historical item_data; newly granted station2/cond DID!
+	require.Equal(t, []syncwire.BackfillTarget{{StationID: st2ID, ItemName: "cond"}}, dataBackfilled)
+	his, err := db.GetDataHistory(st2ID, "cond", 0, 10000)
+	require.NoError(t, err)
+	require.Equal(t, []common.DataTimeStruct{{Value: 33.3, Millisecond: 3000}}, his)
 }

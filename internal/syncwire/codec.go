@@ -10,11 +10,16 @@ import (
 )
 
 const (
-	wireCodecVersion byte = 2
+	batchCodecVersion byte = 2
+	relayCodecVersion byte = 2
 
 	hasMoreFlagData   byte = 1 << 0
 	hasMoreFlagStatus byte = 1 << 1
 	hasMoreFlagMask   byte = hasMoreFlagData | hasMoreFlagStatus
+
+	backfillFlagHasMore       byte = 1 << 0
+	backfillFlagHasNextCursor byte = 1 << 1
+	backfillFlagMask          byte = backfillFlagHasMore | backfillFlagHasNextCursor
 )
 
 // DataColumn stores readings for one item (and one station when relayed) in columnar form.
@@ -64,6 +69,47 @@ type RelayFeed struct {
 	StatusEvents  []StatusEvent
 }
 
+// BackfillKind identifies which time-series log POST /relay/backfill paginates.
+type BackfillKind string
+
+const (
+	BackfillKindStatus BackfillKind = "status"
+	BackfillKindData   BackfillKind = "data"
+)
+
+// BackfillTarget identifies one station-level (ItemName == "") or item-level relay target.
+type BackfillTarget struct {
+	StationID uuid.UUID `json:"station_id"`
+	ItemName  string    `json:"item_name"`
+}
+
+// RelayBackfillRequest is the JSON request body for POST /relay/backfill.
+// When HasAfter is true, AfterMicro (and AfterSeq for status) resumes within Targets[0].
+type RelayBackfillRequest struct {
+	Kind       BackfillKind     `json:"kind"`
+	Targets    []BackfillTarget `json:"targets"`
+	HasAfter   bool             `json:"has_after,omitempty"`
+	AfterMicro int64            `json:"after_micro,omitempty"`
+	AfterSeq   int64            `json:"after_seq,omitempty"`
+	Limit      int              `json:"limit,omitempty"`
+}
+
+// RelayBackfill is the binary response for POST /relay/backfill.
+// CompletedCount indicates how many leading Targets from the request are completely drained.
+// When HasMore && HasNextCursor, the caller resumes Targets[CompletedCount] using
+// (NextAfterMicro, NextAfterSeq); when HasMore && !HasNextCursor, Targets[CompletedCount]
+// starts fresh from the beginning.
+type RelayBackfill struct {
+	LogID          uuid.UUID
+	CompletedCount int
+	HasMore        bool
+	HasNextCursor  bool
+	NextAfterMicro int64
+	NextAfterSeq   int64
+	Columns        []DataColumn
+	StatusEvents   []StatusEvent
+}
+
 func encodeHasMoreFlags(dataHasMore, statusHasMore bool) byte {
 	var flags byte
 	if dataHasMore {
@@ -85,7 +131,7 @@ func decodeHasMoreFlags(flags byte) (dataHasMore, statusHasMore bool, err error)
 // EncodeBatch serializes a station batch in compact binary columnar format.
 func EncodeBatch(b Batch) ([]byte, error) {
 	buf := make([]byte, 0, 256)
-	buf = append(buf, wireCodecVersion)
+	buf = append(buf, batchCodecVersion)
 	buf = append(buf, encodeHasMoreFlags(b.DataHasMore, b.StatusHasMore))
 	buf = binary.AppendVarint(buf, b.DataMaxSeq)
 	buf = binary.AppendVarint(buf, b.StatusMaxSeq)
@@ -109,7 +155,7 @@ func DecodeBatch(raw []byte) (Batch, error) {
 	if err != nil {
 		return Batch{}, err
 	}
-	if ver != wireCodecVersion {
+	if ver != batchCodecVersion {
 		return Batch{}, fmt.Errorf("unsupported batch version: %d", ver)
 	}
 
@@ -142,7 +188,7 @@ func DecodeBatch(raw []byte) (Batch, error) {
 // EncodeRelayFeed serializes a relay feed response in compact binary columnar format.
 func EncodeRelayFeed(f RelayFeed) ([]byte, error) {
 	buf := make([]byte, 0, 256)
-	buf = append(buf, wireCodecVersion)
+	buf = append(buf, relayCodecVersion)
 	buf = append(buf, f.LogID[:]...)
 	buf = binary.AppendVarint(buf, f.ConfigVersion)
 	buf = binary.AppendVarint(buf, f.NextDataSeq)
@@ -168,7 +214,7 @@ func DecodeRelayFeed(raw []byte) (RelayFeed, error) {
 	if err != nil {
 		return RelayFeed{}, err
 	}
-	if ver != wireCodecVersion {
+	if ver != relayCodecVersion {
 		return RelayFeed{}, fmt.Errorf("unsupported relay feed version: %d", ver)
 	}
 
@@ -201,6 +247,97 @@ func DecodeRelayFeed(raw []byte) (RelayFeed, error) {
 	}
 	if len(r) != 0 {
 		return RelayFeed{}, fmt.Errorf("trailing bytes in relay feed: %d", len(r))
+	}
+	return f, nil
+}
+
+func encodeBackfillFlags(hasMore, hasNextCursor bool) byte {
+	var flags byte
+	if hasMore {
+		flags |= backfillFlagHasMore
+	}
+	if hasNextCursor {
+		flags |= backfillFlagHasNextCursor
+	}
+	return flags
+}
+
+func decodeBackfillFlags(flags byte) (hasMore, hasNextCursor bool, err error) {
+	if flags&^backfillFlagMask != 0 {
+		return false, false, fmt.Errorf("invalid backfill flags byte: %d", flags)
+	}
+	return flags&backfillFlagHasMore != 0, flags&backfillFlagHasNextCursor != 0, nil
+}
+
+// EncodeRelayBackfill serializes a scoped relay backfill page in compact binary columnar format.
+func EncodeRelayBackfill(f RelayBackfill) ([]byte, error) {
+	if f.CompletedCount < 0 {
+		return nil, fmt.Errorf("negative completed_count in relay backfill: %d", f.CompletedCount)
+	}
+	buf := make([]byte, 0, 256)
+	buf = append(buf, relayCodecVersion)
+	buf = append(buf, f.LogID[:]...)
+	buf = append(buf, encodeBackfillFlags(f.HasMore, f.HasNextCursor))
+	buf = binary.AppendUvarint(buf, uint64(f.CompletedCount))
+	buf = binary.AppendVarint(buf, f.NextAfterMicro)
+	buf = binary.AppendVarint(buf, f.NextAfterSeq)
+
+	var err error
+	buf, err = appendColumns(buf, f.Columns, true)
+	if err != nil {
+		return nil, err
+	}
+	buf, err = appendStatusEvents(buf, f.StatusEvents, true)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// DecodeRelayBackfill decodes a binary payload produced by EncodeRelayBackfill.
+func DecodeRelayBackfill(raw []byte) (RelayBackfill, error) {
+	r := byteReader(raw)
+	ver, err := r.readByte()
+	if err != nil {
+		return RelayBackfill{}, err
+	}
+	if ver != relayCodecVersion {
+		return RelayBackfill{}, fmt.Errorf("unsupported relay backfill version: %d", ver)
+	}
+
+	var f RelayBackfill
+	if f.LogID, err = r.readUUID(); err != nil {
+		return RelayBackfill{}, err
+	}
+	flags, err := r.readByte()
+	if err != nil {
+		return RelayBackfill{}, err
+	}
+	if f.HasMore, f.HasNextCursor, err = decodeBackfillFlags(flags); err != nil {
+		return RelayBackfill{}, err
+	}
+	completed, err := r.readUvarint()
+	if err != nil {
+		return RelayBackfill{}, err
+	}
+	if completed > math.MaxInt32 {
+		return RelayBackfill{}, fmt.Errorf("completed_count out of range: %d", completed)
+	}
+	f.CompletedCount = int(completed)
+	if f.NextAfterMicro, err = r.readVarint(); err != nil {
+		return RelayBackfill{}, err
+	}
+	if f.NextAfterSeq, err = r.readVarint(); err != nil {
+		return RelayBackfill{}, err
+	}
+	if f.Columns, err = readColumns(&r, true); err != nil {
+		return RelayBackfill{}, err
+	}
+	if f.StatusEvents, err = readStatusEvents(&r, true); err != nil {
+		return RelayBackfill{}, err
+	}
+	if len(r) != 0 {
+		return RelayBackfill{}, fmt.Errorf("trailing bytes in relay backfill: %d", len(r))
 	}
 	return f, nil
 }

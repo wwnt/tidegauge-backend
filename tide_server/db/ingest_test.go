@@ -6,12 +6,13 @@ import (
 	"time"
 
 	"tide/internal/common"
+	"tide/internal/syncwire"
 
 	"github.com/google/uuid"
 )
 
 func (s *dbSuite) TestIngestIdempotencyAndMonotonicStatus() {
-	startDataSeq, startStatusSeq, err := LatestFeedSeqs()
+	startDataSeq, startStatusSeq, err := LatestFeedSeqs(0)
 	s.Require().NoError(err)
 
 	clientLogID := uuid.New()
@@ -61,10 +62,10 @@ func (s *dbSuite) TestIngestIdempotencyAndMonotonicStatus() {
 	// Verify QueryRelayFeed reports DataHasMore and StatusHasMore independently.
 	// This test inserted 2 data points and 3 status events after start*Seq; with limit=2,
 	// dataHasMore=false and statusHasMore=true.
-	_, _, dataHasMore, _, _, statusHasMore, err := QueryRelayFeed("tgm-admin", true, startDataSeq, startStatusSeq, 2, 0)
+	page, err := QueryRelayFeed("tgm-admin", true, startDataSeq, startStatusSeq, 2, 0)
 	s.Require().NoError(err)
-	s.False(dataHasMore)
-	s.True(statusHasMore)
+	s.False(page.DataHasMore)
+	s.True(page.StatusHasMore)
 
 	storedLogID, dSeq, sSeq, err := GetStationCursor(station1.Id)
 	s.Require().NoError(err)
@@ -88,6 +89,9 @@ func (s *dbSuite) TestIngestConcurrentCursorNeverSkipsRows() {
 	const perWriter = 50
 	const totalExpected = writers * perWriter
 
+	startDataSeq, startStatusSeq, err := LatestFeedSeqs(0)
+	s.Require().NoError(err)
+
 	var (
 		wg          sync.WaitGroup
 		writersDone atomic.Bool
@@ -109,12 +113,6 @@ func (s *dbSuite) TestIngestConcurrentCursorNeverSkipsRows() {
 		}(w)
 	}
 
-	_, startDataSeq := int64(0), int64(0)
-	_, startStatusSeq, err := LatestFeedSeqs()
-	s.Require().NoError(err)
-	startDataSeq, _, err = LatestFeedSeqs()
-	s.Require().NoError(err)
-
 	observed := make(map[int64]struct{})
 	dataCursor := startDataSeq
 	statusCursor := startStatusSeq
@@ -125,32 +123,172 @@ func (s *dbSuite) TestIngestConcurrentCursorNeverSkipsRows() {
 	}()
 
 	for {
-		cols, nextData, dataHasMore, _, nextStatus, statusHasMore, qErr := QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 25, 0)
+		page, qErr := QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 25, 0)
 		s.Require().NoError(qErr)
-		for _, c := range cols {
+		for _, c := range page.Columns {
 			for _, ts := range c.Timestamps {
 				observed[ts] = struct{}{}
 			}
 		}
-		dataCursor = nextData
-		statusCursor = nextStatus
-		if dataHasMore || statusHasMore || nextData > dataCursor {
+		prevData := dataCursor
+		dataCursor = page.NextDataSeq
+		statusCursor = page.NextStatusSeq
+		if page.DataHasMore || page.StatusHasMore || page.NextDataSeq > prevData {
 			continue
 		}
 		if writersDone.Load() {
 			// One final drain poll after all writers completed.
-			cols, nextData, _, _, _, _, qErr = QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 500, 0)
+			page, qErr = QueryRelayFeed("tgm-admin", true, dataCursor, statusCursor, 500, 0)
 			s.Require().NoError(qErr)
-			for _, c := range cols {
+			for _, c := range page.Columns {
 				for _, ts := range c.Timestamps {
 					observed[ts] = struct{}{}
 				}
 			}
-			_ = nextData
 			break
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
 
 	s.Len(observed, totalExpected, "concurrent relay cursor scan must observe every committed point with zero skips")
+}
+
+func (s *dbSuite) TestLatestFeedSeqsAndQueryRelayBackfill() {
+	// Ensure sync_state exists.
+	syncState, err := EnsureSyncState()
+	s.Require().NoError(err)
+
+	// Use a dedicated item so pre-seeded fixture rows on item1 don't mix into pagination assertions.
+	const bfItem = "bf_cond"
+	s.Require().NoError(EditItem(Item{StationId: station1.Id, Name: bfItem, Type: "conductivity", DeviceName: device1.Name}))
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	old1 := time.UnixMicro(1_700_000_000_100_100).UTC() // sub-millisecond .100ms
+	old2 := time.UnixMicro(1_700_000_000_100_600).UTC() // same millisecond, +.500us
+	old3 := time.UnixMicro(1_700_000_001_000_000).UTC()
+
+	_, err = Ingest(
+		[]IngestPoint{
+			{StationID: station1.Id, ItemName: bfItem, RecordedAt: old1, Value: 1.1},
+			{StationID: station1.Id, ItemName: bfItem, RecordedAt: old2, Value: 1.2},
+			{StationID: station1.Id, ItemName: bfItem, RecordedAt: old3, Value: 1.3},
+			// Delayed fresh point inside 1h window.
+			{StationID: station1.Id, ItemName: bfItem, RecordedAt: now, Value: 9.9},
+		},
+		[]IngestStatusEvent{
+			{StationID: station1.Id, ItemName: "", ChangedAt: old1, Status: common.Normal, Detail: "online"},
+			{StationID: station1.Id, ItemName: bfItem, ChangedAt: old1, Status: common.Abnormal, Detail: "subms-1"},
+			{StationID: station1.Id, ItemName: bfItem, ChangedAt: old2, Status: common.Normal, Detail: "subms-2"},
+		},
+		nil, nil,
+	)
+	s.Require().NoError(err)
+
+	// LatestFeedSeqs with 1h delay must stop strictly before the fresh point.
+	noDelaySeq, _, err := LatestFeedSeqs(0)
+	s.Require().NoError(err)
+	delayedSeq, _, err := LatestFeedSeqs(time.Hour)
+	s.Require().NoError(err)
+	s.Less(delayedSeq, noDelaySeq, "LatestFeedSeqs must not advance past delayed rows")
+
+	// Backfill status across 2 targets with limit=1 (exercises exact boundary & sub-ms keyset cursor).
+	targets := []syncwire.BackfillTarget{
+		{StationID: station1.Id, ItemName: ""},
+		{StationID: station1.Id, ItemName: bfItem},
+	}
+	var gotEvents []syncwire.StatusEvent
+	rem := targets
+	hasAfter := false
+	afterMicro := int64(0)
+	afterSeq := int64(0)
+	pages := 0
+	for len(rem) > 0 {
+		pages++
+		s.LessOrEqual(pages, 10, "backfill pagination must not loop")
+		resp, qErr := QueryRelayBackfill("tgm-admin", true, syncwire.RelayBackfillRequest{
+			Kind:       syncwire.BackfillKindStatus,
+			Targets:    rem,
+			HasAfter:   hasAfter,
+			AfterMicro: afterMicro,
+			AfterSeq:   afterSeq,
+		}, 1, 0)
+		s.Require().NoError(qErr)
+		s.Equal(syncState.LogID, resp.LogID)
+		gotEvents = append(gotEvents, resp.StatusEvents...)
+		rem = rem[resp.CompletedCount:]
+		if resp.HasMore && resp.HasNextCursor {
+			hasAfter = true
+			afterMicro = resp.NextAfterMicro
+			afterSeq = resp.NextAfterSeq
+		} else {
+			hasAfter = false
+			afterMicro = 0
+			afterSeq = 0
+		}
+	}
+	s.Len(gotEvents, 3)
+	s.Equal("", gotEvents[0].ItemName)
+	s.Equal("subms-1", gotEvents[1].Detail)
+	s.Equal("subms-2", gotEvents[2].Detail)
+
+	// Backfill data with limit=1 and 1h delay: must paginate past sub-ms rows and exclude the fresh point.
+	rem = []syncwire.BackfillTarget{{StationID: station1.Id, ItemName: bfItem}}
+	hasAfter = false
+	afterMicro = 0
+	var gotVals []float64
+	pages = 0
+	for len(rem) > 0 {
+		pages++
+		s.LessOrEqual(pages, 10, "data backfill pagination must not loop on sub-millisecond timestamps")
+		resp, qErr := QueryRelayBackfill("tgm-admin", true, syncwire.RelayBackfillRequest{
+			Kind:       syncwire.BackfillKindData,
+			Targets:    rem,
+			HasAfter:   hasAfter,
+			AfterMicro: afterMicro,
+		}, 1, time.Hour)
+		s.Require().NoError(qErr)
+		for _, col := range resp.Columns {
+			gotVals = append(gotVals, col.Values...)
+		}
+		rem = rem[resp.CompletedCount:]
+		if resp.HasMore && resp.HasNextCursor {
+			hasAfter = true
+			afterMicro = resp.NextAfterMicro
+		} else {
+			hasAfter = false
+			afterMicro = 0
+		}
+	}
+	s.Equal([]float64{1.1, 1.2, 1.3}, gotVals)
+
+	// Non-admin without permission receives ErrBackfillForbidden.
+	_, err = QueryRelayBackfill("unprivileged_user", false, syncwire.RelayBackfillRequest{
+		Kind:    syncwire.BackfillKindStatus,
+		Targets: targets,
+	}, 100, 0)
+	s.ErrorIs(err, ErrBackfillForbidden)
+
+	// Atomic IngestBackfill scope updates preserve opposite flags.
+	tStation := UpstreamScopeTarget{StationID: station1.Id, ItemName: ""}
+	tItem := UpstreamScopeTarget{StationID: station1.Id, ItemName: bfItem}
+	_, err = IngestBackfill(nil, nil, &UpstreamScopeUpdate{
+		UpstreamID:   upstream1.Id,
+		Targets:      []UpstreamScopeTarget{tStation, tItem},
+		StatusSynced: true,
+	})
+	s.Require().NoError(err)
+	scopes, err := GetUpstreamSyncScopes(upstream1.Id)
+	s.Require().NoError(err)
+	s.Equal(UpstreamScopeState{StatusSynced: true, DataSynced: true}, scopes[tStation])
+	s.Equal(UpstreamScopeState{StatusSynced: true, DataSynced: false}, scopes[tItem])
+
+	_, err = IngestBackfill(nil, nil, &UpstreamScopeUpdate{
+		UpstreamID: upstream1.Id,
+		Targets:    []UpstreamScopeTarget{tItem},
+		DataSynced: true,
+	})
+	s.Require().NoError(err)
+	scopes, err = GetUpstreamSyncScopes(upstream1.Id)
+	s.Require().NoError(err)
+	s.Equal(UpstreamScopeState{StatusSynced: true, DataSynced: true}, scopes[tItem])
 }

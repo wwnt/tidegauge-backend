@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	StationPath     = "/sync/station"
-	RelayConfigPath = "/relay/config"
-	RelayFeedPath   = "/relay/feed"
+	StationPath       = "/sync/station"
+	RelayConfigPath   = "/relay/config"
+	RelayFeedPath     = "/relay/feed"
+	RelayBackfillPath = "/relay/backfill"
 
 	DefaultMaxFrameBytes int64 = 32 << 20 // 32 MiB
 )
@@ -42,6 +43,11 @@ func RelayConfigURL(raw string) (string, error) {
 // RelayFeedURL builds the relay feed long-poll URL from an upstream base URL.
 func RelayFeedURL(raw string) (string, error) {
 	return joinBaseURL(raw, RelayFeedPath)
+}
+
+// RelayBackfillURL builds the scoped relay backfill URL from an upstream base URL.
+func RelayBackfillURL(raw string) (string, error) {
+	return joinBaseURL(raw, RelayBackfillPath)
 }
 
 // DoUpgrade initiates an HTTP protocol upgrade (compatible with Go net/http and nginx)

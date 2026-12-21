@@ -1,6 +1,10 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"time"
+
 	"github.com/google/uuid"
 )
 
@@ -23,8 +27,12 @@ func EnsureSyncState() (SyncState, error) {
 
 // GetSyncState reads the singleton sync_state row.
 func GetSyncState() (SyncState, error) {
+	return getSyncStateQuery(TideDB)
+}
+
+func getSyncStateQuery(q querier) (SyncState, error) {
 	var s SyncState
-	err := TideDB.QueryRow(`select log_id, config_version from sync_state where id = 1`).Scan(&s.LogID, &s.ConfigVersion)
+	err := q.QueryRow(`select log_id, config_version from sync_state where id = 1`).Scan(&s.LogID, &s.ConfigVersion)
 	return s, err
 }
 
@@ -41,12 +49,56 @@ func BumpConfigVersion() (int64, error) {
 	return version, err
 }
 
-// LatestFeedSeqs returns the current maximum item_data.seq and status_events.seq values.
-func LatestFeedSeqs() (dataSeq int64, statusSeq int64, err error) {
-	if err = TideDB.QueryRow(`select coalesce(max(seq), 0) from item_data`).Scan(&dataSeq); err != nil {
-		return 0, 0, err
+// LatestFeedSeqs returns the current consumable maximum item_data.seq (respecting dataDelay)
+// and status_events.seq values.
+func LatestFeedSeqs(dataDelay time.Duration) (dataSeq int64, statusSeq int64, err error) {
+	return latestFeedSeqsQuery(TideDB, dataDelay)
+}
+
+// GetSyncStateAndLatestSeqs reads sync_state and consumable feed sequence watermarks inside a
+// single REPEATABLE READ snapshot so callers never observe a torn log_id/seq pair.
+func GetSyncStateAndLatestSeqs(dataDelay time.Duration) (state SyncState, dataSeq int64, statusSeq int64, err error) {
+	tx, err := TideDB.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return SyncState{}, 0, 0, err
 	}
-	if err = TideDB.QueryRow(`select coalesce(max(seq), 0) from status_events`).Scan(&statusSeq); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	state, err = getSyncStateQuery(tx)
+	if err != nil {
+		return SyncState{}, 0, 0, err
+	}
+	dataSeq, statusSeq, err = latestFeedSeqsQuery(tx, dataDelay)
+	if err != nil {
+		return SyncState{}, 0, 0, err
+	}
+	return state, dataSeq, statusSeq, nil
+}
+
+func latestFeedSeqsQuery(q querier, dataDelay time.Duration) (dataSeq int64, statusSeq int64, err error) {
+	if dataDelay > 0 {
+		cutoff := time.Now().UTC().Add(-dataDelay)
+		var barrier sql.NullInt64
+		if err = q.QueryRow(
+			`select min(seq) from item_data where recorded_at > $1`,
+			cutoff,
+		).Scan(&barrier); err != nil {
+			return 0, 0, err
+		}
+		if barrier.Valid {
+			dataSeq = barrier.Int64 - 1
+		} else if err = q.QueryRow(`select coalesce(max(seq), 0) from item_data`).Scan(&dataSeq); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		if err = q.QueryRow(`select coalesce(max(seq), 0) from item_data`).Scan(&dataSeq); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err = q.QueryRow(`select coalesce(max(seq), 0) from status_events`).Scan(&statusSeq); err != nil {
 		return 0, 0, err
 	}
 	return dataSeq, statusSeq, nil

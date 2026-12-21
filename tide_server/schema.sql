@@ -106,6 +106,16 @@ create table upstream_stations
     primary key (upstream_id, station_id)
 );
 
+create table upstream_sync_scopes
+(
+    upstream_id   integer not null references upstreams on delete cascade,
+    station_id    uuid    not null,
+    item_name     varchar not null default '',
+    status_synced boolean not null default false,
+    data_synced   boolean not null default false,
+    primary key (upstream_id, station_id, item_name)
+);
+
 create table users
 (
     username      varchar                not null primary key,

@@ -2,6 +2,8 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -16,10 +18,13 @@ import (
 )
 
 const (
-	defaultFeedLimit   = 1000
-	maxFeedLimit       = 5000
-	defaultFeedWaitSec = 30
-	maxFeedWaitSec     = 60
+	defaultFeedLimit         = 1000
+	defaultBackfillDataLimit = 5000
+	maxFeedLimit             = 5000
+	maxBackfillTargets       = 2000
+	maxBackfillRequestBytes  = 1 << 20
+	defaultFeedWaitSec       = 30
+	maxFeedWaitSec           = 60
 )
 
 // ConfigItem carries pure item configuration metadata (no live status) for GET /relay/config.
@@ -79,15 +84,14 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	role := s.Auth.RoleFromRequest(r)
 	isAdmin := role >= auth.Admin
 
-	syncState, err := db.GetSyncState()
-	if err != nil {
-		s.log().Error("relay config: get sync_state failed", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+	var dataDelay time.Duration
+	if s.DataDelaySec != nil {
+		dataDelay = s.DataDelaySec()
 	}
-	latestDataSeq, latestStatusSeq, err := db.LatestFeedSeqs()
+
+	syncState, latestDataSeq, latestStatusSeq, err := db.GetSyncStateAndLatestSeqs(dataDelay)
 	if err != nil {
-		s.log().Error("relay config: get latest feed seqs failed", "error", err)
+		s.log().Error("relay config: get sync_state and latest feed seqs failed", "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -256,14 +260,7 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			waitCh = s.Notifier.WaitChan()
 		}
 
-		syncState, err := db.GetSyncState()
-		if err != nil {
-			s.log().Error("relay feed: get sync_state failed", "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		cols, nextDataSeq, dataHasMore, events, nextStatusSeq, statusHasMore, err := db.QueryRelayFeed(
+		page, err := db.QueryRelayFeed(
 			username, isAdmin, dataAfter, statusAfter, int(limit64), dataDelay,
 		)
 		if err != nil {
@@ -272,19 +269,19 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		hasPayload := len(cols) > 0 || len(events) > 0 || nextDataSeq > dataAfter || nextStatusSeq > statusAfter
-		cfgChanged := clientCfgVer > 0 && syncState.ConfigVersion != clientCfgVer
+		hasPayload := len(page.Columns) > 0 || len(page.StatusEvents) > 0 || page.NextDataSeq > dataAfter || page.NextStatusSeq > statusAfter
+		cfgChanged := clientCfgVer > 0 && page.SyncState.ConfigVersion != clientCfgVer
 
 		if hasPayload || cfgChanged || waitSec == 0 || time.Now().After(deadline) {
 			encoded, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
-				LogID:         syncState.LogID,
-				ConfigVersion: syncState.ConfigVersion,
-				NextDataSeq:   nextDataSeq,
-				NextStatusSeq: nextStatusSeq,
-				DataHasMore:   dataHasMore,
-				StatusHasMore: statusHasMore,
-				Columns:       cols,
-				StatusEvents:  events,
+				LogID:         page.SyncState.LogID,
+				ConfigVersion: page.SyncState.ConfigVersion,
+				NextDataSeq:   page.NextDataSeq,
+				NextStatusSeq: page.NextStatusSeq,
+				DataHasMore:   page.DataHasMore,
+				StatusHasMore: page.StatusHasMore,
+				Columns:       page.Columns,
+				StatusEvents:  page.StatusEvents,
 			})
 			if err != nil {
 				s.log().Error("relay feed: encode response failed", "error", err)
@@ -312,6 +309,71 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			waitSec = 0
 		}
 	}
+}
+
+// BackfillHandler handles POST /relay/backfill for stateless, index-backed historical backfill
+// of newly visible station/item targets.
+func (s *Server) BackfillHandler(w http.ResponseWriter, r *http.Request) {
+	if s.Auth.UsernameFromRequest == nil || s.Auth.RoleFromRequest == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	username := s.Auth.UsernameFromRequest(r)
+	isAdmin := s.Auth.RoleFromRequest(r) >= auth.Admin
+
+	var req syncwire.RelayBackfillRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBackfillRequestBytes)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if req.Kind != syncwire.BackfillKindStatus && req.Kind != syncwire.BackfillKindData {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if len(req.Targets) > maxBackfillTargets || req.Limit < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	limit := req.Limit
+	if limit == 0 {
+		if req.Kind == syncwire.BackfillKindData {
+			limit = defaultBackfillDataLimit
+		} else {
+			limit = defaultFeedLimit
+		}
+	}
+	if limit > maxFeedLimit {
+		limit = maxFeedLimit
+	}
+
+	var dataDelay time.Duration
+	if s.DataDelaySec != nil {
+		dataDelay = s.DataDelaySec()
+	}
+
+	page, err := db.QueryRelayBackfill(username, isAdmin, req, limit, dataDelay)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrBackfillForbidden):
+			w.WriteHeader(http.StatusForbidden)
+		case errors.Is(err, db.ErrInvalidBackfillKind):
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			s.log().Error("relay backfill: query failed", "kind", req.Kind, "targets", len(req.Targets), "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		return
+	}
+
+	encoded, err := syncwire.EncodeRelayBackfill(page)
+	if err != nil {
+		s.log().Error("relay backfill: encode response failed", "error", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(encoded)
 }
 
 func parseOptionalInt64(raw string, def int64) (int64, error) {

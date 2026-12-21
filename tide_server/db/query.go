@@ -5,6 +5,7 @@ import "database/sql"
 // querier 是 *sql.DB 和 *sql.Tx 共有的查询入口。
 type querier interface {
 	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
 }
 
 // queryAll 执行查询，用 scan 把每一行读进一个新的 T，并按顺序收集成切片。

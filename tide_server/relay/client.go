@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,15 +24,22 @@ import (
 )
 
 const (
-	configRequestTimeout = 30 * time.Second
-	feedRequestGrace     = 30 * time.Second
+	configRequestTimeout      = 30 * time.Second
+	feedRequestGrace          = 30 * time.Second
+	backfillRequestTimeout    = 60 * time.Second
+	maxBackfillRefreshRetries = 5
 )
 
 // ErrRelayUnsupported indicates that the upstream server returned 404 for GET /relay/config
 // (e.g., an older upstream still running legacy v1 sync only).
 var ErrRelayUnsupported = errors.New("upstream does not support HTTP relay")
 
-// IngestHints classifies whether an ingested feed page is historical catch-up or live streaming.
+var (
+	errBackfillForbidden    = errors.New("relay backfill target forbidden")
+	errBackfillLogIDChanged = errors.New("relay backfill upstream log_id changed")
+)
+
+// IngestHints classifies whether an ingested feed or backfill page is historical catch-up or live streaming.
 type IngestHints struct {
 	DataBackfill   bool
 	StatusBackfill bool
@@ -73,15 +81,16 @@ func sortedStatusEvents(m map[statusTargetKey]db.InsertedStatusEvent) []db.Inser
 
 // DownstreamConfig identifies one upstream relay link and its HTTP auth client.
 type DownstreamConfig struct {
-	UpstreamID       int
-	BaseURL          string
-	AuthClient       *upstreamauth.Client
-	EditLock         *sync.Mutex
-	Notifier         DownstreamNotifier
-	FeedLimit        int
-	FeedWaitSec      int
-	BackfillFromZero bool
-	Logger           *slog.Logger
+	UpstreamID        int
+	BaseURL           string
+	AuthClient        *upstreamauth.Client
+	EditLock          *sync.Mutex
+	Notifier          DownstreamNotifier
+	FeedLimit         int
+	BackfillDataLimit int
+	FeedWaitSec       int
+	BackfillFromZero  bool
+	Logger            *slog.Logger
 }
 
 func (cfg DownstreamConfig) log() *slog.Logger {
@@ -91,8 +100,34 @@ func (cfg DownstreamConfig) log() *slog.Logger {
 	return slog.Default()
 }
 
-// RunDownstreamSync runs one full HTTP relay lifecycle (config snapshot + feed long-polling)
-// until ctx cancels, an unrecoverable error occurs, or ErrRelayUnsupported is returned.
+type downstreamSession struct {
+	cfg         DownstreamConfig
+	configURL   string
+	feedURL     string
+	backfillURL string
+	feedLimit   int
+	dataLimit   int
+	waitSec     int
+
+	activeLogID  uuid.UUID
+	cfgVer       int64
+	dataCursor   int64
+	statusCursor int64
+	identifiers  map[uuid.UUID]string
+
+	dataCatchingUp         bool
+	statusCatchingUp       bool
+	statusCatchupHadEvents bool
+	pendingFeedStatuses    map[statusTargetKey]db.InsertedStatusEvent
+
+	pendingData    []db.UpstreamScopeTarget
+	dataHasAfter   bool
+	dataAfterMicro int64
+}
+
+// RunDownstreamSync runs one full HTTP relay lifecycle (config snapshot, scoped status/data
+// backfill, and steady-state feed long-polling) until ctx cancels, an unrecoverable error occurs,
+// or ErrRelayUnsupported is returned.
 func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 	if cfg.AuthClient == nil {
 		return errors.New("relay downstream: nil auth client")
@@ -105,181 +140,594 @@ func RunDownstreamSync(ctx context.Context, cfg DownstreamConfig) error {
 	if err != nil {
 		return err
 	}
-	limit := cfg.FeedLimit
-	if limit <= 0 {
-		limit = defaultFeedLimit
+	backfillURL, err := syncwire.RelayBackfillURL(cfg.BaseURL)
+	if err != nil {
+		return err
+	}
+
+	feedLimit := cfg.FeedLimit
+	if feedLimit <= 0 {
+		feedLimit = defaultFeedLimit
+	}
+	dataLimit := cfg.BackfillDataLimit
+	if dataLimit <= 0 {
+		dataLimit = defaultBackfillDataLimit
 	}
 	waitSec := cfg.FeedWaitSec
 	if waitSec <= 0 {
 		waitSec = defaultFeedWaitSec
 	}
 
-	snap, err := fetchConfigSnapshot(ctx, cfg.AuthClient, configURL)
+	sess := &downstreamSession{
+		cfg:                 cfg,
+		configURL:           configURL,
+		feedURL:             feedURL,
+		backfillURL:         backfillURL,
+		feedLimit:           feedLimit,
+		dataLimit:           dataLimit,
+		waitSec:             waitSec,
+		pendingFeedStatuses: make(map[statusTargetKey]db.InsertedStatusEvent),
+	}
+	if err = sess.bootstrap(ctx); err != nil {
+		return err
+	}
+	return sess.runLoop(ctx)
+}
+
+func (s *downstreamSession) bootstrap(ctx context.Context) error {
+	prevStations, err := db.GetStationsByUpstreamId(s.cfg.UpstreamID)
 	if err != nil {
 		return err
 	}
-	identifiers, err := applyConfigSnapshot(cfg, snap)
+	prevStationSet := make(map[uuid.UUID]struct{}, len(prevStations))
+	for _, st := range prevStations {
+		prevStationSet[st.Id] = struct{}{}
+	}
+
+	snap, err := fetchConfigSnapshot(ctx, s.cfg.AuthClient, s.configURL)
+	if err != nil {
+		return err
+	}
+	identifiers, err := applyConfigSnapshot(s.cfg, snap)
 	if err != nil {
 		return err
 	}
 
-	dataCursor, statusCursor, err := reconcileUpstreamCursor(cfg, snap)
+	storedLogID, hasLogID, dCursor, sCursor, err := db.GetUpstreamCursor(s.cfg.UpstreamID)
 	if err != nil {
 		return err
 	}
-	activeLogID := snap.LogID
-	cfgVer := snap.ConfigVersion
-	dataCatchingUp := dataCursor < snap.LatestDataSeq
-	statusCatchingUp := statusCursor < snap.LatestStatusSeq
-	statusCatchupHadEvents := false
-	pendingStatuses := make(map[statusTargetKey]db.InsertedStatusEvent)
 
-	cfg.log().Info("Upstream HTTP relay connected",
-		"upstream_id", cfg.UpstreamID,
-		"url", cfg.BaseURL,
-		"log_id", activeLogID,
-		"config_version", cfgVer,
+	desired := desiredScopesFromSnapshot(snap)
+	switch {
+	case !hasLogID:
+		// Brand-new downstream: position steady-state cursors at the snapshot watermark so
+		// scoped backfill reconstructs 100% of permitted status history (and historical item_data
+		// when BackfillFromZero is true) without scanning unauthorized stations.
+		s.activeLogID = snap.LogID
+		s.dataCursor = snap.LatestDataSeq
+		s.statusCursor = snap.LatestStatusSeq
+		s.dataCatchingUp = false
+		s.statusCatchingUp = false
+		if err = db.ResetUpstreamCursorAndClearScopes(s.cfg.UpstreamID, snap.LogID, s.dataCursor, s.statusCursor); err != nil {
+			return err
+		}
+		if !s.cfg.BackfillFromZero {
+			if err = db.SeedUpstreamSyncScopes(s.cfg.UpstreamID, desired, false, true); err != nil {
+				return err
+			}
+		}
+		s.cfg.log().Info("Initialized upstream relay cursors",
+			"upstream_id", s.cfg.UpstreamID,
+			"log_id", snap.LogID,
+			"data_cursor", s.dataCursor,
+			"status_cursor", s.statusCursor,
+			"backfill_from_zero", s.cfg.BackfillFromZero,
+		)
+	case storedLogID != snap.LogID:
+		s.cfg.log().Warn("Upstream log_id changed on connect, resetting relay cursors and scopes",
+			"upstream_id", s.cfg.UpstreamID,
+			"old_log_id", storedLogID,
+			"new_log_id", snap.LogID,
+		)
+		s.activeLogID = snap.LogID
+		s.dataCursor = snap.LatestDataSeq
+		s.statusCursor = snap.LatestStatusSeq
+		s.dataCatchingUp = false
+		s.statusCatchingUp = false
+		if err = db.ResetUpstreamCursorAndClearScopes(s.cfg.UpstreamID, snap.LogID, s.dataCursor, s.statusCursor); err != nil {
+			return err
+		}
+	default:
+		s.activeLogID = snap.LogID
+		s.dataCursor = dCursor
+		s.statusCursor = sCursor
+		s.dataCatchingUp = dCursor < snap.LatestDataSeq
+		s.statusCatchingUp = sCursor < snap.LatestStatusSeq
+
+		// Smooth upgrade from earlier v2 servers whose upstream_sync_scopes ledger is initially empty:
+		// mark already-known stations as data_synced=true (when !BackfillFromZero) to avoid
+		// re-pulling multi-year item_data, while still bootstrapping 100% of status_events and
+		// any newly granted stations' data.
+		if !s.cfg.BackfillFromZero && len(prevStationSet) > 0 {
+			storedScopes, scopeErr := db.GetUpstreamSyncScopes(s.cfg.UpstreamID)
+			if scopeErr != nil {
+				return scopeErr
+			}
+			if len(storedScopes) == 0 {
+				var existingTargets []db.UpstreamScopeTarget
+				for _, t := range desired {
+					if _, existed := prevStationSet[t.StationID]; existed {
+						existingTargets = append(existingTargets, t)
+					}
+				}
+				if err = db.SeedUpstreamSyncScopes(s.cfg.UpstreamID, existingTargets, false, true); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	s.identifiers = identifiers
+	s.cfgVer = snap.ConfigVersion
+
+	if err = s.reconcileAndDrainStatus(ctx, snap); err != nil {
+		return err
+	}
+
+	s.cfg.log().Info("Upstream HTTP relay connected",
+		"upstream_id", s.cfg.UpstreamID,
+		"url", s.cfg.BaseURL,
+		"log_id", s.activeLogID,
+		"config_version", s.cfgVer,
 		"stations", len(snap.Stations),
-		"data_cursor", dataCursor,
-		"status_cursor", statusCursor,
-		"data_catching_up", dataCatchingUp,
-		"status_catching_up", statusCatchingUp,
+		"data_cursor", s.dataCursor,
+		"status_cursor", s.statusCursor,
+		"data_catching_up", s.dataCatchingUp,
+		"status_catching_up", s.statusCatchingUp,
+		"pending_data_backfill_targets", len(s.pendingData),
 	)
+	return nil
+}
 
+func (s *downstreamSession) runLoop(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		q := url.Values{}
-		q.Set("data_after", strconv.FormatInt(dataCursor, 10))
-		q.Set("status_after", strconv.FormatInt(statusCursor, 10))
-		q.Set("cfg_ver", strconv.FormatInt(cfgVer, 10))
-		q.Set("wait", strconv.Itoa(waitSec))
-		q.Set("limit", strconv.Itoa(limit))
+		// Interleave one scoped item_data backfill page per iteration so live /relay/feed
+		// updates for other stations are never starved during multi-page historical backfill.
+		if len(s.pendingData) > 0 {
+			if err := s.stepDataBackfill(ctx); err != nil {
+				switch {
+				case errors.Is(err, errBackfillForbidden):
+					s.cfg.log().Info("Upstream data backfill rejected as forbidden, refreshing config",
+						"upstream_id", s.cfg.UpstreamID)
+					if err = s.refreshConfig(ctx); err != nil {
+						return err
+					}
+					continue
+				case errors.Is(err, errBackfillLogIDChanged):
+					if err = s.resetOnLogIDChange(ctx); err != nil {
+						return err
+					}
+					continue
+				default:
+					return err
+				}
+			}
+		}
 
-		feed, err := fetchFeed(ctx, cfg.AuthClient, feedURL+"?"+q.Encode(), waitSec)
+		pollWait := s.waitSec
+		if len(s.pendingData) > 0 {
+			pollWait = 0
+		}
+
+		q := url.Values{}
+		q.Set("data_after", strconv.FormatInt(s.dataCursor, 10))
+		q.Set("status_after", strconv.FormatInt(s.statusCursor, 10))
+		q.Set("cfg_ver", strconv.FormatInt(s.cfgVer, 10))
+		q.Set("wait", strconv.Itoa(pollWait))
+		q.Set("limit", strconv.Itoa(s.feedLimit))
+
+		feed, err := fetchFeed(ctx, s.cfg.AuthClient, s.feedURL+"?"+q.Encode(), pollWait)
 		if err != nil {
 			return err
 		}
 
-		if feed.LogID != activeLogID {
-			cfg.log().Warn("Upstream relay log_id changed, resetting cursor",
-				"upstream_id", cfg.UpstreamID, "old_log_id", activeLogID, "new_log_id", feed.LogID)
-			snap, err = fetchConfigSnapshot(ctx, cfg.AuthClient, configURL)
-			if err != nil {
-				return err
-			}
-			identifiers, err = applyConfigSnapshot(cfg, snap)
-			if err != nil {
-				return err
-			}
-			activeLogID = snap.LogID
-			cfgVer = snap.ConfigVersion
-			dataCursor = 0
-			statusCursor = 0
-			dataCatchingUp = snap.LatestDataSeq > 0
-			statusCatchingUp = snap.LatestStatusSeq > 0
-			statusCatchupHadEvents = false
-			clear(pendingStatuses)
-			if err = db.SetUpstreamCursor(cfg.UpstreamID, activeLogID, dataCursor, statusCursor); err != nil {
+		if feed.LogID != s.activeLogID {
+			s.cfg.log().Warn("Upstream relay log_id changed, resetting cursors and scopes",
+				"upstream_id", s.cfg.UpstreamID, "old_log_id", s.activeLogID, "new_log_id", feed.LogID)
+			if err = s.resetOnLogIDChange(ctx); err != nil {
 				return err
 			}
 			continue
 		}
 
-		isDataBackfill := dataCatchingUp || feed.DataHasMore
-		isStatusBackfill := statusCatchingUp || feed.StatusHasMore
+		isDataBackfill := s.dataCatchingUp || feed.DataHasMore
+		isStatusBackfill := s.statusCatchingUp || feed.StatusHasMore
 
-		points := make([]db.IngestPoint, 0)
-		for _, col := range feed.Columns {
-			for i, ts := range col.Timestamps {
-				points = append(points, db.IngestPoint{
-					StationID:  col.StationID,
-					ItemName:   col.ItemName,
-					RecordedAt: time.UnixMilli(ts),
-					Value:      col.Values[i],
-				})
-			}
-		}
+		points := columnsToIngestPoints(feed.Columns)
+		events := statusEventsToIngest(feed.StatusEvents)
 
-		events := make([]db.IngestStatusEvent, 0, len(feed.StatusEvents))
-		for _, ev := range feed.StatusEvents {
-			events = append(events, db.IngestStatusEvent{
-				StationID: ev.StationID,
-				ItemName:  ev.ItemName,
-				ChangedAt: time.UnixMilli(ev.ChangedAt),
-				Status:    ev.Status,
-				Detail:    ev.Detail,
-			})
-		}
-
-		if len(points) > 0 || len(events) > 0 || feed.NextDataSeq != dataCursor || feed.NextStatusSeq != statusCursor {
+		if len(points) > 0 || len(events) > 0 || feed.NextDataSeq != s.dataCursor || feed.NextStatusSeq != s.statusCursor {
 			res, err := db.Ingest(points, events, nil, &db.UpstreamCursorUpdate{
-				UpstreamID:   cfg.UpstreamID,
-				LogID:        activeLogID,
+				UpstreamID:   s.cfg.UpstreamID,
+				LogID:        s.activeLogID,
 				DataCursor:   feed.NextDataSeq,
 				StatusCursor: feed.NextStatusSeq,
 			})
 			if err != nil {
 				return err
 			}
-			dataCursor = feed.NextDataSeq
-			statusCursor = feed.NextStatusSeq
+			s.dataCursor = feed.NextDataSeq
+			s.statusCursor = feed.NextStatusSeq
 			if isStatusBackfill {
 				if len(res.StatusEvents) > 0 || len(res.AppliedStatuses) > 0 {
-					statusCatchupHadEvents = true
+					s.statusCatchupHadEvents = true
 				}
 				for _, ev := range res.AppliedStatuses {
-					pendingStatuses[statusTargetKey{stationID: ev.StationID, itemName: ev.ItemName}] = ev
+					s.pendingFeedStatuses[statusTargetKey{stationID: ev.StationID, itemName: ev.ItemName}] = ev
 				}
 			}
-			if cfg.Notifier != nil {
-				cfg.Notifier.OnIngest(res, identifiers, IngestHints{
+			if s.cfg.Notifier != nil {
+				s.cfg.Notifier.OnIngest(res, s.identifiers, IngestHints{
 					DataBackfill:   isDataBackfill,
 					StatusBackfill: isStatusBackfill,
 				})
 			}
 		}
 
-		dataCatchingUp = feed.DataHasMore
-		statusCatchingUp = feed.StatusHasMore
-		if isStatusBackfill && !statusCatchingUp {
-			if statusCatchupHadEvents && cfg.Notifier != nil {
-				cfg.Notifier.OnStatusCatchupDone(sortedStatusEvents(pendingStatuses), identifiers)
+		s.dataCatchingUp = feed.DataHasMore
+		s.statusCatchingUp = feed.StatusHasMore
+		if isStatusBackfill && !s.statusCatchingUp {
+			if s.statusCatchupHadEvents && s.cfg.Notifier != nil {
+				s.cfg.Notifier.OnStatusCatchupDone(sortedStatusEvents(s.pendingFeedStatuses), s.identifiers)
 			}
-			statusCatchupHadEvents = false
-			clear(pendingStatuses)
+			s.statusCatchupHadEvents = false
+			clear(s.pendingFeedStatuses)
 		}
 
-		if feed.ConfigVersion != cfgVer {
-			cfg.log().Info("Upstream config_version changed, refreshing snapshot",
-				"upstream_id", cfg.UpstreamID, "old_cfg_ver", cfgVer, "new_cfg_ver", feed.ConfigVersion)
-			snap, err = fetchConfigSnapshot(ctx, cfg.AuthClient, configURL)
-			if err != nil {
+		if feed.ConfigVersion != s.cfgVer {
+			s.cfg.log().Info("Upstream config_version changed, refreshing snapshot",
+				"upstream_id", s.cfg.UpstreamID, "old_cfg_ver", s.cfgVer, "new_cfg_ver", feed.ConfigVersion)
+			if err = s.refreshConfig(ctx); err != nil {
 				return err
 			}
-			identifiers, err = applyConfigSnapshot(cfg, snap)
-			if err != nil {
-				return err
-			}
-			if snap.LogID != activeLogID {
-				cfg.log().Warn("Upstream log_id changed during config refresh, resetting cursor",
-					"upstream_id", cfg.UpstreamID, "old_log_id", activeLogID, "new_log_id", snap.LogID)
-				activeLogID = snap.LogID
-				dataCursor = 0
-				statusCursor = 0
-				dataCatchingUp = snap.LatestDataSeq > 0
-				statusCatchingUp = snap.LatestStatusSeq > 0
-				statusCatchupHadEvents = false
-				clear(pendingStatuses)
-				if err = db.SetUpstreamCursor(cfg.UpstreamID, activeLogID, dataCursor, statusCursor); err != nil {
-					return err
-				}
-			}
-			cfgVer = snap.ConfigVersion
 		}
 	}
+}
+
+func (s *downstreamSession) refreshConfig(ctx context.Context) error {
+	snap, err := fetchConfigSnapshot(ctx, s.cfg.AuthClient, s.configURL)
+	if err != nil {
+		return err
+	}
+	identifiers, err := applyConfigSnapshot(s.cfg, snap)
+	if err != nil {
+		return err
+	}
+	s.identifiers = identifiers
+	if snap.LogID != s.activeLogID {
+		s.cfg.log().Warn("Upstream log_id changed during config refresh, resetting cursors and scopes",
+			"upstream_id", s.cfg.UpstreamID, "old_log_id", s.activeLogID, "new_log_id", snap.LogID)
+		return s.applyLogIDReset(ctx, snap)
+	}
+	s.cfgVer = snap.ConfigVersion
+	return s.reconcileAndDrainStatus(ctx, snap)
+}
+
+func (s *downstreamSession) resetOnLogIDChange(ctx context.Context) error {
+	snap, err := fetchConfigSnapshot(ctx, s.cfg.AuthClient, s.configURL)
+	if err != nil {
+		return err
+	}
+	identifiers, err := applyConfigSnapshot(s.cfg, snap)
+	if err != nil {
+		return err
+	}
+	s.identifiers = identifiers
+	return s.applyLogIDReset(ctx, snap)
+}
+
+func (s *downstreamSession) applyLogIDReset(ctx context.Context, snap ConfigSnapshot) error {
+	s.activeLogID = snap.LogID
+	s.cfgVer = snap.ConfigVersion
+	s.dataCursor = snap.LatestDataSeq
+	s.statusCursor = snap.LatestStatusSeq
+	s.dataCatchingUp = false
+	s.statusCatchingUp = false
+	s.statusCatchupHadEvents = false
+	clear(s.pendingFeedStatuses)
+	s.pendingData = nil
+	s.dataHasAfter = false
+	s.dataAfterMicro = 0
+
+	if err := db.ResetUpstreamCursorAndClearScopes(s.cfg.UpstreamID, s.activeLogID, s.dataCursor, s.statusCursor); err != nil {
+		return err
+	}
+	return s.reconcileAndDrainStatus(ctx, snap)
+}
+
+// reconcileAndDrainStatus diffs snap's permitted scope against upstream_sync_scopes, removes
+// revoked targets, drains all pending status backfills synchronously, and updates pendingData.
+func (s *downstreamSession) reconcileAndDrainStatus(ctx context.Context, snap ConfigSnapshot) error {
+	for attempt := 0; attempt < maxBackfillRefreshRetries; attempt++ {
+		pendingStatus, pendingData, err := reconcileUpstreamScopes(s.cfg.UpstreamID, snap)
+		if err != nil {
+			return err
+		}
+		if len(pendingStatus) > 0 {
+			err = s.drainStatusBackfill(ctx, pendingStatus)
+			if errors.Is(err, errBackfillForbidden) {
+				s.cfg.log().Info("Upstream status backfill rejected as forbidden, refreshing config",
+					"upstream_id", s.cfg.UpstreamID)
+				snap, err = fetchConfigSnapshot(ctx, s.cfg.AuthClient, s.configURL)
+				if err != nil {
+					return err
+				}
+				identifiers, appErr := applyConfigSnapshot(s.cfg, snap)
+				if appErr != nil {
+					return appErr
+				}
+				s.identifiers = identifiers
+				if snap.LogID != s.activeLogID {
+					return s.applyLogIDReset(ctx, snap)
+				}
+				s.cfgVer = snap.ConfigVersion
+				continue
+			}
+			if errors.Is(err, errBackfillLogIDChanged) {
+				return s.resetOnLogIDChange(ctx)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		s.pendingData = pendingData
+		s.dataHasAfter = false
+		s.dataAfterMicro = 0
+		return nil
+	}
+	return errors.New("relay downstream: exceeded config refresh retries during status backfill")
+}
+
+func (s *downstreamSession) drainStatusBackfill(ctx context.Context, targets []db.UpstreamScopeTarget) error {
+	remaining := targets
+	hasAfter := false
+	afterMicro := int64(0)
+	afterSeq := int64(0)
+	hadEvents := false
+	appliedMap := make(map[statusTargetKey]db.InsertedStatusEvent)
+
+	for len(remaining) > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		batch := remaining
+		if len(batch) > maxBackfillTargets {
+			batch = batch[:maxBackfillTargets]
+		}
+
+		resp, err := fetchBackfill(ctx, s.cfg.AuthClient, s.backfillURL, syncwire.RelayBackfillRequest{
+			Kind:       syncwire.BackfillKindStatus,
+			Targets:    toWireTargets(batch),
+			HasAfter:   hasAfter,
+			AfterMicro: afterMicro,
+			AfterSeq:   afterSeq,
+			Limit:      s.feedLimit,
+		})
+		if err != nil {
+			return err
+		}
+		if resp.LogID != s.activeLogID {
+			return errBackfillLogIDChanged
+		}
+		if err = validateBackfillProgress(resp, len(batch)); err != nil {
+			return err
+		}
+
+		events := statusEventsToIngest(resp.StatusEvents)
+		completed := batch[:resp.CompletedCount]
+
+		res, err := db.IngestBackfill(nil, events, &db.UpstreamScopeUpdate{
+			UpstreamID:   s.cfg.UpstreamID,
+			Targets:      completed,
+			StatusSynced: true,
+		})
+		if err != nil {
+			return err
+		}
+		if len(res.StatusEvents) > 0 || len(res.AppliedStatuses) > 0 {
+			hadEvents = true
+		}
+		for _, ev := range res.AppliedStatuses {
+			appliedMap[statusTargetKey{stationID: ev.StationID, itemName: ev.ItemName}] = ev
+		}
+		if s.cfg.Notifier != nil && (len(res.StatusEvents) > 0 || len(res.AppliedStatuses) > 0) {
+			s.cfg.Notifier.OnIngest(res, s.identifiers, IngestHints{StatusBackfill: true})
+		}
+
+		remaining = remaining[resp.CompletedCount:]
+		if resp.HasMore && resp.HasNextCursor {
+			hasAfter = true
+			afterMicro = resp.NextAfterMicro
+			afterSeq = resp.NextAfterSeq
+		} else {
+			hasAfter = false
+			afterMicro = 0
+			afterSeq = 0
+		}
+	}
+
+	if hadEvents && s.cfg.Notifier != nil {
+		s.cfg.Notifier.OnStatusCatchupDone(sortedStatusEvents(appliedMap), s.identifiers)
+	}
+	return nil
+}
+
+func (s *downstreamSession) stepDataBackfill(ctx context.Context) error {
+	batch := s.pendingData
+	if len(batch) > maxBackfillTargets {
+		batch = batch[:maxBackfillTargets]
+	}
+
+	resp, err := fetchBackfill(ctx, s.cfg.AuthClient, s.backfillURL, syncwire.RelayBackfillRequest{
+		Kind:       syncwire.BackfillKindData,
+		Targets:    toWireTargets(batch),
+		HasAfter:   s.dataHasAfter,
+		AfterMicro: s.dataAfterMicro,
+		Limit:      s.dataLimit,
+	})
+	if err != nil {
+		return err
+	}
+	if resp.LogID != s.activeLogID {
+		return errBackfillLogIDChanged
+	}
+	if err = validateBackfillProgress(resp, len(batch)); err != nil {
+		return err
+	}
+
+	points := columnsToIngestPoints(resp.Columns)
+	completed := batch[:resp.CompletedCount]
+
+	res, err := db.IngestBackfill(points, nil, &db.UpstreamScopeUpdate{
+		UpstreamID: s.cfg.UpstreamID,
+		Targets:    completed,
+		DataSynced: true,
+	})
+	if err != nil {
+		return err
+	}
+	if s.cfg.Notifier != nil && len(res.DataPoints) > 0 {
+		s.cfg.Notifier.OnIngest(res, s.identifiers, IngestHints{DataBackfill: true})
+	}
+
+	s.pendingData = s.pendingData[resp.CompletedCount:]
+	if resp.HasMore && resp.HasNextCursor {
+		s.dataHasAfter = true
+		s.dataAfterMicro = resp.NextAfterMicro
+	} else {
+		s.dataHasAfter = false
+		s.dataAfterMicro = 0
+	}
+	return nil
+}
+
+func validateBackfillProgress(resp syncwire.RelayBackfill, batchLen int) error {
+	if resp.CompletedCount < 0 || resp.CompletedCount > batchLen {
+		return fmt.Errorf("relay backfill completed_count %d out of range [0, %d]", resp.CompletedCount, batchLen)
+	}
+	if !resp.HasMore && resp.CompletedCount != batchLen {
+		return fmt.Errorf("relay backfill ended without has_more after %d/%d targets", resp.CompletedCount, batchLen)
+	}
+	if resp.HasMore && resp.CompletedCount == 0 && !resp.HasNextCursor {
+		return errors.New("relay backfill made no progress")
+	}
+	return nil
+}
+
+func desiredScopesFromSnapshot(snap ConfigSnapshot) []db.UpstreamScopeTarget {
+	seen := make(map[db.UpstreamScopeTarget]struct{})
+	for _, st := range snap.Stations {
+		seen[db.UpstreamScopeTarget{StationID: st.Id, ItemName: ""}] = struct{}{}
+		for _, it := range st.Items {
+			seen[db.UpstreamScopeTarget{StationID: st.Id, ItemName: it.Name}] = struct{}{}
+		}
+	}
+	targets := make([]db.UpstreamScopeTarget, 0, len(seen))
+	for t := range seen {
+		targets = append(targets, t)
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		if a, b := targets[i].StationID.String(), targets[j].StationID.String(); a != b {
+			return a < b
+		}
+		return targets[i].ItemName < targets[j].ItemName
+	})
+	return targets
+}
+
+func reconcileUpstreamScopes(upstreamID int, snap ConfigSnapshot) (pendingStatus, pendingData []db.UpstreamScopeTarget, err error) {
+	desired := desiredScopesFromSnapshot(snap)
+	desiredSet := make(map[db.UpstreamScopeTarget]struct{}, len(desired))
+	for _, t := range desired {
+		desiredSet[t] = struct{}{}
+	}
+
+	stored, err := db.GetUpstreamSyncScopes(upstreamID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var removed []db.UpstreamScopeTarget
+	for t := range stored {
+		if _, ok := desiredSet[t]; !ok {
+			removed = append(removed, t)
+		}
+	}
+	if len(removed) > 0 {
+		if err = db.DeleteUpstreamSyncScopes(upstreamID, removed); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	for _, t := range desired {
+		state := stored[t]
+		if !state.StatusSynced {
+			pendingStatus = append(pendingStatus, t)
+		}
+		if t.ItemName != "" && !state.DataSynced {
+			pendingData = append(pendingData, t)
+		}
+	}
+	return pendingStatus, pendingData, nil
+}
+
+func toWireTargets(targets []db.UpstreamScopeTarget) []syncwire.BackfillTarget {
+	out := make([]syncwire.BackfillTarget, len(targets))
+	for i, t := range targets {
+		out[i] = syncwire.BackfillTarget{
+			StationID: t.StationID,
+			ItemName:  t.ItemName,
+		}
+	}
+	return out
+}
+
+func columnsToIngestPoints(cols []syncwire.DataColumn) []db.IngestPoint {
+	total := 0
+	for _, col := range cols {
+		total += len(col.Timestamps)
+	}
+	points := make([]db.IngestPoint, 0, total)
+	for _, col := range cols {
+		for i, ts := range col.Timestamps {
+			points = append(points, db.IngestPoint{
+				StationID:  col.StationID,
+				ItemName:   col.ItemName,
+				RecordedAt: time.UnixMilli(ts),
+				Value:      col.Values[i],
+			})
+		}
+	}
+	return points
+}
+
+func statusEventsToIngest(src []syncwire.StatusEvent) []db.IngestStatusEvent {
+	events := make([]db.IngestStatusEvent, 0, len(src))
+	for _, ev := range src {
+		events = append(events, db.IngestStatusEvent{
+			StationID: ev.StationID,
+			ItemName:  ev.ItemName,
+			ChangedAt: time.UnixMilli(ev.ChangedAt),
+			Status:    ev.Status,
+			Detail:    ev.Detail,
+		})
+	}
+	return events
 }
 
 func fetchConfigSnapshot(ctx context.Context, client *upstreamauth.Client, url string) (ConfigSnapshot, error) {
@@ -346,42 +794,42 @@ func fetchFeed(ctx context.Context, client *upstreamauth.Client, url string, wai
 	return syncwire.DecodeRelayFeed(raw)
 }
 
-func reconcileUpstreamCursor(cfg DownstreamConfig, snap ConfigSnapshot) (dataCursor, statusCursor int64, err error) {
-	storedLogID, hasLogID, dCursor, sCursor, err := db.GetUpstreamCursor(cfg.UpstreamID)
+func fetchBackfill(ctx context.Context, client *upstreamauth.Client, url string, body syncwire.RelayBackfillRequest) (syncwire.RelayBackfill, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, backfillRequestTimeout)
+	defer cancel()
+
+	payload, err := json.Marshal(body)
 	if err != nil {
-		return 0, 0, err
+		return syncwire.RelayBackfill{}, err
 	}
-	if !hasLogID {
-		if !cfg.BackfillFromZero {
-			dCursor = snap.LatestDataSeq
+
+	resp, err := client.DoWithAuth(reqCtx, func(token string) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
 		}
-		// Always start status_cursor at 0 so a brand-new downstream reconstructs current
-		// station/item statuses and status history purely from the ordered /relay/feed stream.
-		sCursor = 0
-		if err = db.SetUpstreamCursor(cfg.UpstreamID, snap.LogID, dCursor, sCursor); err != nil {
-			return 0, 0, err
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		cfg.log().Info("Initialized upstream relay cursors",
-			"upstream_id", cfg.UpstreamID,
-			"log_id", snap.LogID,
-			"data_cursor", dCursor,
-			"status_cursor", sCursor,
-			"backfill_from_zero", cfg.BackfillFromZero,
-		)
-		return dCursor, sCursor, nil
+		return req, nil
+	})
+	if err != nil {
+		return syncwire.RelayBackfill{}, err
 	}
-	if storedLogID != snap.LogID {
-		cfg.log().Warn("Upstream log_id changed on connect, resetting relay cursors to 0",
-			"upstream_id", cfg.UpstreamID,
-			"old_log_id", storedLogID,
-			"new_log_id", snap.LogID,
-		)
-		if err = db.SetUpstreamCursor(cfg.UpstreamID, snap.LogID, 0, 0); err != nil {
-			return 0, 0, err
-		}
-		return 0, 0, nil
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusForbidden {
+		return syncwire.RelayBackfill{}, errBackfillForbidden
 	}
-	return dCursor, sCursor, nil
+	if resp.StatusCode != http.StatusOK {
+		return syncwire.RelayBackfill{}, fmt.Errorf("relay backfill HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, syncwire.DefaultMaxFrameBytes))
+	if err != nil {
+		return syncwire.RelayBackfill{}, err
+	}
+	return syncwire.DecodeRelayBackfill(raw)
 }
 
 type stationDiff struct {

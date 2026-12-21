@@ -4,7 +4,7 @@
 - `main.go`: server entrypoint, `-migrate` / `-migrate-verify-only` CLI, and startup flow.
 - `controller/`: HTTP/WebSocket handlers (`router.go`), unified status/data APIs (`log.go`, `station.go`), and temporary legacy v1 handlers (`station_sync.go`, `sync_server.go`, `sync_client*.go`).
 - `syncstation/`: HTTP Upgrade station sync ingress (`POST /sync/station`), session registry, and live snapshot proxy.
-- `relay/`: stateless HTTP relay server (`GET /relay/config`, `GET /relay/feed`) and downstream pull client with v1 404 fallback.
+- `relay/`: stateless HTTP relay server (`GET /relay/config`, `GET /relay/feed`, `POST /relay/backfill`) and downstream pull client (`upstream_sync_scopes` ledger) with v1 404 fallback.
 - `db/`: PostgreSQL data access (`items`, `item_data`, `status_events`, `sync_state`, unified `Ingest` in `ingest.go`, legacy migration in `migrate.go`). `queryAll` in `query.go` is the helper for multi-row queries.
 - `auth/`: JWT user manager and Postgres permission checks.
 - `global/`: config loading and shared runtime state.

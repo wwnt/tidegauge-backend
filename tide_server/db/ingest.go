@@ -1,7 +1,10 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -48,6 +51,15 @@ type UpstreamCursorUpdate struct {
 	LogID        uuid.UUID
 	DataCursor   int64
 	StatusCursor int64
+}
+
+// UpstreamScopeUpdate marks completed scoped backfill targets in upstream_sync_scopes
+// atomically inside the same Ingest transaction as the backfilled rows.
+type UpstreamScopeUpdate struct {
+	UpstreamID   int
+	Targets      []UpstreamScopeTarget
+	StatusSynced bool
+	DataSynced   bool
 }
 
 // InsertedPoint describes a point newly inserted into item_data (not a duplicate).
@@ -107,7 +119,28 @@ func Ingest(
 	stationCursor *StationCursorUpdate,
 	upstreamCursor *UpstreamCursorUpdate,
 ) (IngestResult, error) {
-	if len(points) == 0 && len(statuses) == 0 && stationCursor == nil && upstreamCursor == nil {
+	return ingest(points, statuses, stationCursor, upstreamCursor, nil)
+}
+
+// IngestBackfill atomically persists scoped backfill points or status events together with
+// upstream_sync_scopes completion markers under the same transaction-scoped advisory lock.
+func IngestBackfill(
+	points []IngestPoint,
+	statuses []IngestStatusEvent,
+	scopeUpdate *UpstreamScopeUpdate,
+) (IngestResult, error) {
+	return ingest(points, statuses, nil, nil, scopeUpdate)
+}
+
+func ingest(
+	points []IngestPoint,
+	statuses []IngestStatusEvent,
+	stationCursor *StationCursorUpdate,
+	upstreamCursor *UpstreamCursorUpdate,
+	scopeUpdate *UpstreamScopeUpdate,
+) (IngestResult, error) {
+	hasScopeUpdate := scopeUpdate != nil && len(scopeUpdate.Targets) > 0 && (scopeUpdate.StatusSynced || scopeUpdate.DataSynced)
+	if len(points) == 0 && len(statuses) == 0 && stationCursor == nil && upstreamCursor == nil && !hasScopeUpdate {
 		return IngestResult{}, nil
 	}
 
@@ -160,10 +193,55 @@ func Ingest(
 		}
 	}
 
+	if hasScopeUpdate {
+		if err = markUpstreamScopesTx(tx, scopeUpdate); err != nil {
+			return IngestResult{}, err
+		}
+	}
+
 	if err = tx.Commit(); err != nil {
 		return IngestResult{}, err
 	}
 	return result, nil
+}
+
+func markUpstreamScopesTx(tx *sql.Tx, update *UpstreamScopeUpdate) error {
+	stationIDs := make([]string, len(update.Targets))
+	itemNames := make([]string, len(update.Targets))
+	for i, t := range update.Targets {
+		stationIDs[i] = t.StationID.String()
+		itemNames[i] = t.ItemName
+	}
+
+	var query string
+	switch {
+	case update.StatusSynced && update.DataSynced:
+		query = `
+			insert into upstream_sync_scopes (upstream_id, station_id, item_name, status_synced, data_synced)
+			select $1, u.station_id, u.item_name, true, true
+			  from unnest($2::uuid[], $3::varchar[]) as u(station_id, item_name)
+			on conflict (upstream_id, station_id, item_name) do update
+			   set status_synced = true, data_synced = true`
+	case update.StatusSynced:
+		query = `
+			insert into upstream_sync_scopes (upstream_id, station_id, item_name, status_synced, data_synced)
+			select $1, u.station_id, u.item_name, true, (u.item_name = '')
+			  from unnest($2::uuid[], $3::varchar[]) as u(station_id, item_name)
+			on conflict (upstream_id, station_id, item_name) do update
+			   set status_synced = true`
+	case update.DataSynced:
+		query = `
+			insert into upstream_sync_scopes (upstream_id, station_id, item_name, status_synced, data_synced)
+			select $1, u.station_id, u.item_name, false, true
+			  from unnest($2::uuid[], $3::varchar[]) as u(station_id, item_name)
+			on conflict (upstream_id, station_id, item_name) do update
+			   set data_synced = true`
+	default:
+		return nil
+	}
+
+	_, err := tx.Exec(query, update.UpstreamID, stationIDs, itemNames)
+	return err
 }
 
 func resolveItemIDsTx(tx *sql.Tx, points []IngestPoint) (map[stationItemKey]int, error) {
@@ -512,8 +590,20 @@ func ResetStationCursor(stationID, clientLogID uuid.UUID) error {
 	return err
 }
 
-// QueryRelayFeed reads ordered incremental item_data and status_events rows after the given
-// sequence cursors, enforcing data_delay_sec barrier semantics and per-user permission filtering.
+// RelayFeedPage holds a snapshot-consistent incremental page returned by QueryRelayFeed.
+type RelayFeedPage struct {
+	SyncState     SyncState
+	Columns       []syncwire.DataColumn
+	NextDataSeq   int64
+	DataHasMore   bool
+	StatusEvents  []syncwire.StatusEvent
+	NextStatusSeq int64
+	StatusHasMore bool
+}
+
+// QueryRelayFeed reads sync_state plus ordered incremental item_data and status_events rows
+// after the given sequence cursors inside a single REPEATABLE READ read-only snapshot,
+// enforcing data_delay_sec barrier semantics and per-user permission filtering.
 func QueryRelayFeed(
 	username string,
 	isAdmin bool,
@@ -521,32 +611,36 @@ func QueryRelayFeed(
 	statusAfter int64,
 	limit int,
 	dataDelay time.Duration,
-) (
-	columns []syncwire.DataColumn,
-	nextDataSeq int64,
-	dataHasMore bool,
-	events []syncwire.StatusEvent,
-	nextStatusSeq int64,
-	statusHasMore bool,
-	err error,
-) {
+) (RelayFeedPage, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
-	nextDataSeq = dataAfter
-	nextStatusSeq = statusAfter
+
+	tx, err := TideDB.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return RelayFeedPage{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	syncState, err := getSyncStateQuery(tx)
+	if err != nil {
+		return RelayFeedPage{}, err
+	}
 
 	var dataUpperSeq *int64
 	if dataDelay > 0 {
-		cutoff := time.Now().Add(-dataDelay)
+		cutoff := time.Now().UTC().Add(-dataDelay)
 		// Do not advance nextDataSeq past the earliest row still inside the delay window,
 		// otherwise rows at higher seqs would pull the cursor over it permanently.
 		var barrier sql.NullInt64
-		if err = TideDB.QueryRow(
+		if err = tx.QueryRow(
 			`select min(seq) from item_data where seq > $1 and recorded_at > $2`,
 			dataAfter, cutoff,
 		).Scan(&barrier); err != nil {
-			return nil, dataAfter, false, nil, statusAfter, false, err
+			return RelayFeedPage{}, err
 		}
 		if barrier.Valid {
 			v := barrier.Int64 - 1
@@ -554,20 +648,29 @@ func QueryRelayFeed(
 		}
 	}
 
-	columns, nextDataSeq, dataHasMore, err = queryRelayDataColumns(username, isAdmin, dataAfter, dataUpperSeq, limit)
+	columns, nextDataSeq, dataHasMore, err := queryRelayDataColumnsTx(tx, username, isAdmin, dataAfter, dataUpperSeq, limit)
 	if err != nil {
-		return nil, dataAfter, false, nil, statusAfter, false, err
+		return RelayFeedPage{}, err
 	}
 
-	events, nextStatusSeq, statusHasMore, err = queryRelayStatusEvents(username, isAdmin, statusAfter, limit)
+	events, nextStatusSeq, statusHasMore, err := queryRelayStatusEventsTx(tx, username, isAdmin, statusAfter, limit)
 	if err != nil {
-		return nil, dataAfter, false, nil, statusAfter, false, err
+		return RelayFeedPage{}, err
 	}
 
-	return columns, nextDataSeq, dataHasMore, events, nextStatusSeq, statusHasMore, nil
+	return RelayFeedPage{
+		SyncState:     syncState,
+		Columns:       columns,
+		NextDataSeq:   nextDataSeq,
+		DataHasMore:   dataHasMore,
+		StatusEvents:  events,
+		NextStatusSeq: nextStatusSeq,
+		StatusHasMore: statusHasMore,
+	}, nil
 }
 
-func queryRelayDataColumns(
+func queryRelayDataColumnsTx(
+	tx *sql.Tx,
 	username string,
 	isAdmin bool,
 	dataAfter int64,
@@ -597,7 +700,7 @@ func queryRelayDataColumns(
 	}
 	query += ` order by d.seq asc limit $2`
 
-	rows, err := TideDB.Query(query, args...)
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, dataAfter, false, err
 	}
@@ -645,14 +748,15 @@ func queryRelayDataColumns(
 	return columns, nextSeq, hasMore, nil
 }
 
-func queryRelayStatusEvents(
+func queryRelayStatusEventsTx(
+	tx *sql.Tx,
 	username string,
 	isAdmin bool,
 	statusAfter int64,
 	limit int,
 ) (events []syncwire.StatusEvent, nextSeq int64, hasMore bool, err error) {
 	nextSeq = statusAfter
-	rows, err := TideDB.Query(`
+	rows, err := tx.Query(`
 		select e.seq, e.station_id, e.item_name, e.changed_at, e.status, e.detail,
 		       case when $3 then true
 		            when e.item_name = '' then exists (
@@ -710,4 +814,318 @@ func queryRelayStatusEvents(
 		return nil, statusAfter, false, err
 	}
 	return events, nextSeq, hasMore, nil
+}
+
+var (
+	// ErrBackfillForbidden indicates at least one requested backfill target is not permitted for the caller.
+	ErrBackfillForbidden = errors.New("backfill target forbidden")
+	// ErrInvalidBackfillKind indicates an unsupported backfill kind in RelayBackfillRequest.
+	ErrInvalidBackfillKind = errors.New("invalid backfill kind")
+)
+
+func loadPermittedTargetsTx(tx *sql.Tx, username string) (map[uuid.UUID]map[string]struct{}, error) {
+	rows, err := tx.Query(`select station_id, item_name from permissions_item_data where username = $1`, username)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	permitted := make(map[uuid.UUID]map[string]struct{})
+	for rows.Next() {
+		var (
+			stationID uuid.UUID
+			itemName  string
+		)
+		if err = rows.Scan(&stationID, &itemName); err != nil {
+			return nil, err
+		}
+		items := permitted[stationID]
+		if items == nil {
+			items = make(map[string]struct{})
+			permitted[stationID] = items
+		}
+		items[itemName] = struct{}{}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return permitted, nil
+}
+
+func isBackfillTargetPermitted(permitted map[uuid.UUID]map[string]struct{}, isAdmin bool, t syncwire.BackfillTarget) bool {
+	if isAdmin {
+		return true
+	}
+	items := permitted[t.StationID]
+	if t.ItemName == "" {
+		return len(items) > 0
+	}
+	_, ok := items[t.ItemName]
+	return ok
+}
+
+// QueryRelayBackfill paginates historical status_events or item_data for an explicit list of
+// relay targets inside a single REPEATABLE READ snapshot.
+//
+// Each target uses its dedicated B-tree index (status_events_lookup_idx for status,
+// item_data primary key for data) with microsecond keyset pagination, packing multiple small
+// targets into a single response up to limit rows.
+func QueryRelayBackfill(
+	username string,
+	isAdmin bool,
+	req syncwire.RelayBackfillRequest,
+	limit int,
+	dataDelay time.Duration,
+) (syncwire.RelayBackfill, error) {
+	if req.Kind != syncwire.BackfillKindStatus && req.Kind != syncwire.BackfillKindData {
+		return syncwire.RelayBackfill{}, ErrInvalidBackfillKind
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+
+	tx, err := TideDB.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return syncwire.RelayBackfill{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	syncState, err := getSyncStateQuery(tx)
+	if err != nil {
+		return syncwire.RelayBackfill{}, err
+	}
+
+	var permitted map[uuid.UUID]map[string]struct{}
+	if !isAdmin {
+		permitted, err = loadPermittedTargetsTx(tx, username)
+		if err != nil {
+			return syncwire.RelayBackfill{}, err
+		}
+		for _, target := range req.Targets {
+			if !isBackfillTargetPermitted(permitted, false, target) {
+				return syncwire.RelayBackfill{}, ErrBackfillForbidden
+			}
+		}
+	}
+
+	resp := syncwire.RelayBackfill{LogID: syncState.LogID}
+	if len(req.Targets) == 0 {
+		return resp, nil
+	}
+
+	switch req.Kind {
+	case syncwire.BackfillKindStatus:
+		if err = queryRelayBackfillStatusTx(tx, req, limit, &resp); err != nil {
+			return syncwire.RelayBackfill{}, err
+		}
+	case syncwire.BackfillKindData:
+		if err = queryRelayBackfillDataTx(tx, req, limit, dataDelay, &resp); err != nil {
+			return syncwire.RelayBackfill{}, err
+		}
+	}
+	return resp, nil
+}
+
+func queryRelayBackfillStatusTx(tx *sql.Tx, req syncwire.RelayBackfillRequest, limit int, resp *syncwire.RelayBackfill) error {
+	totalRows := 0
+	for i, target := range req.Targets {
+		remaining := limit - totalRows
+		if remaining <= 0 {
+			resp.CompletedCount = i
+			resp.HasMore = true
+			resp.HasNextCursor = false
+			return nil
+		}
+
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if i == 0 && req.HasAfter {
+			rows, err = tx.Query(`
+				select seq, changed_at, status, detail
+				  from status_events
+				 where station_id = $1 and item_name = $2
+				   and (changed_at, seq) > ($3, $4)
+				 order by changed_at asc, seq asc
+				 limit $5`,
+				target.StationID, target.ItemName,
+				time.UnixMicro(req.AfterMicro).UTC(), req.AfterSeq,
+				remaining+1,
+			)
+		} else {
+			rows, err = tx.Query(`
+				select seq, changed_at, status, detail
+				  from status_events
+				 where station_id = $1 and item_name = $2
+				 order by changed_at asc, seq asc
+				 limit $3`,
+				target.StationID, target.ItemName, remaining+1,
+			)
+		}
+		if err != nil {
+			return err
+		}
+
+		var (
+			count         int
+			lastMicro     int64
+			lastSeq       int64
+			targetHasMore bool
+		)
+		for rows.Next() {
+			var (
+				seq       int64
+				changedAt time.Time
+				status    string
+				detail    string
+			)
+			if err = rows.Scan(&seq, &changedAt, &status, &detail); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if count == remaining {
+				targetHasMore = true
+				break
+			}
+			count++
+			totalRows++
+			changedUTC := changedAt.UTC()
+			lastMicro = changedUTC.UnixMicro()
+			lastSeq = seq
+			resp.StatusEvents = append(resp.StatusEvents, syncwire.StatusEvent{
+				StationID: target.StationID,
+				ItemName:  target.ItemName,
+				ChangedAt: changedUTC.UnixMilli(),
+				Status:    status,
+				Detail:    detail,
+			})
+		}
+		if err = rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		if targetHasMore {
+			resp.CompletedCount = i
+			resp.HasMore = true
+			resp.HasNextCursor = true
+			resp.NextAfterMicro = lastMicro
+			resp.NextAfterSeq = lastSeq
+			return nil
+		}
+		resp.CompletedCount = i + 1
+	}
+	return nil
+}
+
+func queryRelayBackfillDataTx(tx *sql.Tx, req syncwire.RelayBackfillRequest, limit int, dataDelay time.Duration, resp *syncwire.RelayBackfill) error {
+	var cutoff *time.Time
+	if dataDelay > 0 {
+		c := time.Now().UTC().Add(-dataDelay)
+		cutoff = &c
+	}
+
+	totalRows := 0
+	for i, target := range req.Targets {
+		if target.ItemName == "" {
+			resp.CompletedCount = i + 1
+			continue
+		}
+		remaining := limit - totalRows
+		if remaining <= 0 {
+			resp.CompletedCount = i
+			resp.HasMore = true
+			resp.HasNextCursor = false
+			return nil
+		}
+
+		var itemID int
+		err := tx.QueryRow(
+			`select id from items where station_id = $1 and name = $2`,
+			target.StationID, target.ItemName,
+		).Scan(&itemID)
+		if errors.Is(err, sql.ErrNoRows) {
+			resp.CompletedCount = i + 1
+			continue
+		}
+		if err != nil {
+			return err
+		}
+
+		query := `select recorded_at, value from item_data where item_id = $1`
+		args := []any{itemID}
+		if i == 0 && req.HasAfter {
+			args = append(args, time.UnixMicro(req.AfterMicro).UTC())
+			query += fmt.Sprintf(` and recorded_at > $%d`, len(args))
+		}
+		if cutoff != nil {
+			args = append(args, *cutoff)
+			query += fmt.Sprintf(` and recorded_at <= $%d`, len(args))
+		}
+		args = append(args, remaining+1)
+		query += fmt.Sprintf(` order by recorded_at asc limit $%d`, len(args))
+
+		rows, err := tx.Query(query, args...)
+		if err != nil {
+			return err
+		}
+
+		var (
+			timestamps    []int64
+			values        []float64
+			count         int
+			lastMicro     int64
+			targetHasMore bool
+		)
+		for rows.Next() {
+			var (
+				recordedAt time.Time
+				value      float64
+			)
+			if err = rows.Scan(&recordedAt, &value); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if count == remaining {
+				targetHasMore = true
+				break
+			}
+			count++
+			totalRows++
+			recUTC := recordedAt.UTC()
+			lastMicro = recUTC.UnixMicro()
+			timestamps = append(timestamps, recUTC.UnixMilli())
+			values = append(values, value)
+		}
+		if err = rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		if len(timestamps) > 0 {
+			resp.Columns = append(resp.Columns, syncwire.DataColumn{
+				StationID:  target.StationID,
+				ItemName:   target.ItemName,
+				Timestamps: timestamps,
+				Values:     values,
+			})
+		}
+
+		if targetHasMore {
+			resp.CompletedCount = i
+			resp.HasMore = true
+			resp.HasNextCursor = true
+			resp.NextAfterMicro = lastMicro
+			resp.NextAfterSeq = 0
+			return nil
+		}
+		resp.CompletedCount = i + 1
+	}
+	return nil
 }

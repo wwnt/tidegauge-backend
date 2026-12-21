@@ -17,7 +17,7 @@ Machine-only Markdown such as `AGENTS.md`, `CLAUDE.md`, and `.claude/plans/*.md`
 
 ## Protocols And Specs
 
-- [Station & Relay Sync protocol](protocols/sync-v2-protocol.md): unified storage, binary columnar station sync (`POST /sync/station`), HTTP relay (`GET /relay/config`, `GET /relay/feed`), and temporary v1 compatibility.
+- [Station & Relay Sync protocol](protocols/sync-v2-protocol.md): unified storage, binary columnar station sync (`POST /sync/station`), HTTP relay (`GET /relay/config`, `GET /relay/feed`, `POST /relay/backfill`), and temporary v1 compatibility.
 
 ## Operations And Troubleshooting
 

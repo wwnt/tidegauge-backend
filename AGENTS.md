@@ -16,7 +16,7 @@ Each module has its own `AGENTS.md` with its layout and rules.
 ## Sync & Storage
 - **Unified Schema**: Both SQLite and Postgres use four core tables: `items`, `item_data`, `status_events`, and `sync_state` (no dynamic per-item tables, no `rpi_status_log`, no `row_id` primary keys). Raspberry Pi CPU temperature is an ordinary item (`rpi_cpu_temp`).
 - **Station Sync (`POST /sync/station`)**: HTTP Upgrade + `yamux` carrying compact binary columnar batches (`internal/syncwire`) with 16-byte acks (`tide_client/controller/sync_client.go`, `tide_server/syncstation/server.go`) plus reverse ONVIF snapshot streams.
-- **Relay Sync (`GET /relay/config`, `GET /relay/feed`)**: Stateless HTTP snapshot + cursor-based long-polling binary feed (`tide_server/relay/`). All Postgres writes go through `db.Ingest` under `pg_advisory_xact_lock`.
+- **Relay Sync (`GET /relay/config`, `GET /relay/feed`, `POST /relay/backfill`)**: Stateless HTTP metadata snapshot + cursor-based long-polling binary feed + index-backed scoped backfill (`tide_server/relay/`, tracked per upstream in `upstream_sync_scopes`). All Postgres writes go through `db.Ingest` / `db.IngestBackfill` under `pg_advisory_xact_lock`.
 - **Temporary v1 coexistence on `tide_server`**: Legacy v1 ingress (`tide_server/controller/station_sync.go`, `sync_server.go`) and downstream fallback (`sync_client.go` on HTTP 404) are retained during rollout, writing into the same unified Postgres tables.
 - Spec: `docs/protocols/sync-v2-protocol.md`.
 

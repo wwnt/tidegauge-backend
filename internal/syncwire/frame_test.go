@@ -81,6 +81,10 @@ func TestURLBuilders(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "http://192.168.11.90/relay/feed", u)
 
+	u, err = RelayBackfillURL("http://192.168.11.90/api/")
+	require.NoError(t, err)
+	require.Equal(t, "http://192.168.11.90/api/relay/backfill", u)
+
 	_, err = StationURL("192.168.1.6:7100")
 	require.Error(t, err)
 }

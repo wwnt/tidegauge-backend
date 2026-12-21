@@ -144,6 +144,14 @@ func UpgradeSchemaTx(tx *sql.Tx) error {
 			log_id         uuid   not null,
 			config_version bigint not null default 1
 		)`,
+		`create table if not exists upstream_sync_scopes (
+			upstream_id   integer not null references upstreams on delete cascade,
+			station_id    uuid    not null,
+			item_name     varchar not null default '',
+			status_synced boolean not null default false,
+			data_synced   boolean not null default false,
+			primary key (upstream_id, station_id, item_name)
+		)`,
 	}
 	for _, stmt := range postDDL {
 		if _, err = tx.Exec(stmt); err != nil {
@@ -165,7 +173,7 @@ func discoverLegacyItemTables(tx *sql.Tx) ([]string, error) {
 		   and t.table_type = 'BASE TABLE'
 		   and c.table_name not in (
 		       'stations', 'devices', 'items', 'item_data', 'status_events', 'sync_state',
-		       'device_record', 'upstreams', 'upstream_stations', 'users',
+		       'device_record', 'upstreams', 'upstream_stations', 'upstream_sync_scopes', 'users',
 		       'permissions_item_data', 'permissions_camera_status',
 		       'item_status_log', 'rpi_status_log',
 		       'station_info_gloss_all', 'station_sea_level'

@@ -68,6 +68,7 @@ func setupRouter() http.Handler {
 	handle(http.MethodPut, gnsssync.UploadPath, gnssServer.UploadHandler)
 	handle(http.MethodGet, syncwire.RelayConfigPath, relayServer.ConfigHandler, authMW...)
 	handle(http.MethodGet, syncwire.RelayFeedPath, relayServer.FeedHandler, authMW...)
+	handle(http.MethodPost, syncwire.RelayBackfillPath, relayServer.BackfillHandler, authMW...)
 	handle(http.MethodPost, syncPath, Sync, validateMiddleware) // Temporary legacy v1 relay compat.
 
 	// Upstream routes.
