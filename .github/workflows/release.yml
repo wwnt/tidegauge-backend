@@ -164,6 +164,10 @@ jobs:
           fi
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --draft=false
           else
             gh release create "${TAG}" dist/* \
               --repo "${GITHUB_REPOSITORY}" \
