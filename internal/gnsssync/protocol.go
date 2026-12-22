@@ -32,11 +32,14 @@ var englishMonths = [...]string{
 
 // ManifestResponse lists completed GNSS files stored on the server for a UTC date range.
 // Keys in Files use the canonical format "<YYYY-MM-DD>/<filename>" mapped to byte size.
+// LatestDate is populated by tail-mode queries (when from/to are omitted) and reports the
+// newest UTC day with at least one stored GNSS file (empty when the station has no files).
 type ManifestResponse struct {
-	Station string           `json:"station"`
-	From    string           `json:"from"`
-	To      string           `json:"to"`
-	Files   map[string]int64 `json:"files"`
+	Station    string           `json:"station"`
+	From       string           `json:"from,omitempty"`
+	To         string           `json:"to,omitempty"`
+	LatestDate string           `json:"latest_date,omitempty"`
+	Files      map[string]int64 `json:"files"`
 }
 
 // UploadResponse is returned after a file is verified and atomically persisted on the server.
@@ -69,6 +72,17 @@ func DayRelDir(day time.Time) string {
 		"Month."+englishMonths[d.Month()-1],
 		fmt.Sprintf("Day.%02d", d.Day()),
 	)
+}
+
+// ParseEnglishMonth maps a 3-letter English month abbreviation ("Jan".."Dec")
+// to its time.Month value.
+func ParseEnglishMonth(abbr string) (time.Month, bool) {
+	for i, name := range englishMonths {
+		if name == abbr {
+			return time.Month(i + 1), true
+		}
+	}
+	return 0, false
 }
 
 // ManifestKey builds the canonical manifest map key "<YYYY-MM-DD>/<filename>".
@@ -189,10 +203,16 @@ func joinBaseURL(raw, endpoint string) (string, error) {
 }
 
 // ManifestURL builds the GNSS manifest endpoint URL for [fromDate, toDate].
+// When both fromDate and toDate are empty, it returns the tail-manifest URL
+// (no query parameters), which returns the station's latest stored date and
+// trailing 2 days of files.
 func ManifestURL(baseURL, fromDate, toDate string) (string, error) {
 	base, err := joinBaseURL(baseURL, ManifestPath)
 	if err != nil {
 		return "", err
+	}
+	if fromDate == "" && toDate == "" {
+		return base, nil
 	}
 	q := url.Values{}
 	q.Set("from", fromDate)

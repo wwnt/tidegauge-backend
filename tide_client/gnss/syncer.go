@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,14 +20,13 @@ import (
 )
 
 const (
-	defaultPollInterval  = 5 * time.Minute
-	defaultLookbackDays  = 30
-	defaultRinexVersion  = "3.04"
-	defaultDeepSyncEvery = 24 * time.Hour
+	defaultPollInterval = 5 * time.Minute
+	defaultRinexVersion = "3.04"
 	// Cross-continent 4G/satellite links with 350-500ms RTT and packet loss can
 	// upload 2-3 MiB .T04 files at ~8-15 KiB/s (~3-5 minutes), so keep a generous cap.
 	defaultUploadTimeout = 10 * time.Minute
 	manifestTimeout      = 30 * time.Second
+	confirmedRetainDays  = 7
 )
 
 var errReceiverScanning = errors.New("trimble receiver filesystem scan in progress")
@@ -44,19 +44,22 @@ type Config struct {
 	StationIdentifier string
 	UploadToken       string
 	PollInterval      time.Duration
-	LookbackDays      int
-	MaxFileBytes      int64
+	// LookbackDays is deprecated and ignored: backfill start is now derived from the
+	// server's latest stored date intersected with the days still present on the receiver.
+	LookbackDays int
+	MaxFileBytes int64
 }
 
 // Syncer performs stateless (zero local disk write) reconciliation between a local
 // Trimble Alloy receiver and tide_server's GNSS manifest/upload API.
 type Syncer struct {
-	cfg           Config
-	trimble       *TrimbleClient
-	uploadHTTP    *http.Client
-	logger        *slog.Logger
-	now           func() time.Time
-	completedDays map[string]bool
+	cfg         Config
+	trimble     *TrimbleClient
+	uploadHTTP  *http.Client
+	logger      *slog.Logger
+	now         func() time.Time
+	confirmed   map[string]int64
+	pendingDays map[string]bool
 }
 
 func newUploadHTTPClient() *http.Client {
@@ -106,12 +109,6 @@ func NewSyncer(cfg Config, logger *slog.Logger) (*Syncer, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
 	}
-	if cfg.LookbackDays <= 0 {
-		cfg.LookbackDays = defaultLookbackDays
-	}
-	if cfg.LookbackDays > gnsssync.MaxManifestDays {
-		cfg.LookbackDays = gnsssync.MaxManifestDays
-	}
 	if cfg.MaxFileBytes <= 0 {
 		cfg.MaxFileBytes = gnsssync.DefaultMaxFileBytes
 	}
@@ -129,17 +126,20 @@ func NewSyncer(cfg Config, logger *slog.Logger) (*Syncer, error) {
 	}
 
 	return &Syncer{
-		cfg:           cfg,
-		trimble:       trimble,
-		uploadHTTP:    newUploadHTTPClient(),
-		logger:        logger,
-		now:           time.Now,
-		completedDays: make(map[string]bool),
+		cfg:         cfg,
+		trimble:     trimble,
+		uploadHTTP:  newUploadHTTPClient(),
+		logger:      logger,
+		now:         time.Now,
+		confirmed:   make(map[string]int64),
+		pendingDays: make(map[string]bool),
 	}, nil
 }
 
-// Run executes an initial deep reconciliation on startup and then polls on cfg.PollInterval
-// until ctx is canceled.
+// Run performs an initial reconciliation against the server's latest stored date on
+// startup and then polls the local receiver on cfg.PollInterval until ctx is canceled.
+// Once caught up, routine polls send zero manifest requests and only upload newly
+// finalized files; any transient error arms reconciliation on the next cycle.
 func (s *Syncer) Run(ctx context.Context) {
 	s.logger.Info("Starting GNSS HTTP sync loop",
 		"receiver", s.cfg.ReceiverURL,
@@ -148,28 +148,21 @@ func (s *Syncer) Run(ctx context.Context) {
 		"station", s.cfg.StationIdentifier,
 		"upload_rinex", s.cfg.UploadRinex,
 		"poll_interval", s.cfg.PollInterval,
-		"lookback_days", s.cfg.LookbackDays,
 	)
 
-	lastDeep := time.Time{}
-	needDeep := true
+	needReconcile := true
 
 	runStep := func() {
-		deep := needDeep || lastDeep.IsZero() || s.now().Sub(lastDeep) >= defaultDeepSyncEvery
-		err := s.SyncOnce(ctx, deep)
+		err := s.SyncOnce(ctx, needReconcile)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			s.logger.Warn("GNSS sync cycle finished with errors", "deep", deep, "error", err)
-			// Keep deep backfill armed so prolonged server/receiver outages self-heal once recovered.
-			needDeep = true
+			s.logger.Warn("GNSS sync cycle finished with errors", "reconcile", needReconcile, "error", err)
+			needReconcile = true
 			return
 		}
-		if deep {
-			lastDeep = s.now()
-			needDeep = false
-		}
+		needReconcile = false
 	}
 
 	runStep()
@@ -186,44 +179,191 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
-// SyncOnce reconciles the receiver against the server manifest for either the recent
-// 2-day window (today + yesterday UTC) or the full lookback_days window when deep is true.
-func (s *Syncer) SyncOnce(ctx context.Context, deep bool) error {
+// SyncOnce synchronizes finalized GNSS files from the local receiver to tide_server
+// in chronological (oldest-first) order.
+//
+// When reconcile is true (startup or recovery after error), it probes the local
+// receiver first, fetches the server's tail manifest (latest stored date plus the
+// trailing 2 days of files), discovers all receiver day directories from that point
+// onward (automatically skipping dates already rotated off the receiver when an outage
+// exceeds receiver retention), and uploads missing or mismatched files.
+//
+// When reconcile is false (steady-state polling), it checks only the local receiver
+// for yesterday, today, and any previously failed pending days, sending zero requests
+// to the server when idle and uploading newly finalized files directly.
+func (s *Syncer) SyncOnce(ctx context.Context, reconcile bool) error {
 	nowUTC := s.now().UTC()
 	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
-	yesterday := today.AddDate(0, 0, -1)
 
-	days := 2
-	if deep && s.cfg.LookbackDays > days {
-		days = s.cfg.LookbackDays
+	if reconcile {
+		return s.reconcileOnce(ctx, today)
 	}
-	fromDay := today.AddDate(0, 0, -(days - 1))
-	fromStr := fromDay.Format(gnsssync.DateLayout)
-	toStr := today.Format(gnsssync.DateLayout)
+	return s.routineOnce(ctx, today)
+}
 
-	manifest, err := s.fetchManifest(ctx, fromStr, toStr)
+func (s *Syncer) reconcileOnce(ctx context.Context, today time.Time) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Probe the local receiver first so an offline or scanning receiver never
+	// generates manifest traffic over cellular/satellite links.
+	years, scanInProg, err := s.trimble.ListYears(ctx)
 	if err != nil {
-		return fmt.Errorf("fetch gnss manifest: %w", err)
+		s.logger.Warn("Failed listing GNSS session years on receiver", "error", err)
+		return err
+	}
+	if scanInProg {
+		s.logger.Warn("Receiver filesystem scan in progress, pausing GNSS sync cycle")
+		return errReceiverScanning
+	}
+	if len(years) == 0 {
+		clear(s.pendingDays)
+		return nil
 	}
 
+	tailResp, err := s.fetchManifest(ctx, "", "")
+	if err != nil {
+		return fmt.Errorf("fetch gnss tail manifest: %w", err)
+	}
+	manifest := tailResp.Files
+
+	var latestDay, tailFrom time.Time
+	if tailResp.LatestDate != "" {
+		latestDay, err = gnsssync.ParseDate(tailResp.LatestDate)
+		if err != nil {
+			return fmt.Errorf("parse server latest_date %q: %w", tailResp.LatestDate, err)
+		}
+		tailFrom = latestDay.AddDate(0, 0, -1)
+	}
+
+	queryMinDay := tailFrom
+	if !queryMinDay.IsZero() {
+		for pStr := range s.pendingDays {
+			if pDay, parseErr := gnsssync.ParseDate(pStr); parseErr == nil && pDay.Before(queryMinDay) {
+				queryMinDay = pDay
+			}
+		}
+	}
+
+	availDays, scanInProg, err := s.trimble.ListDaysFromYears(ctx, years, queryMinDay)
+	if err != nil {
+		s.logger.Warn("Failed discovering GNSS day directories on receiver", "error", err)
+		return err
+	}
+	if scanInProg {
+		s.logger.Warn("Receiver filesystem scan in progress, pausing GNSS sync cycle")
+		return errReceiverScanning
+	}
+	if len(availDays) == 0 {
+		clear(s.pendingDays)
+		return nil
+	}
+
+	if !latestDay.IsZero() && availDays[0].After(latestDay.AddDate(0, 0, 1)) {
+		s.logger.Info("GNSS outage exceeded receiver retention; resuming from oldest available day on receiver",
+			"server_latest", tailResp.LatestDate,
+			"receiver_oldest", availDays[0].Format(gnsssync.DateLayout),
+		)
+	}
+
+	availSet := make(map[string]bool, len(availDays))
+	for _, d := range availDays {
+		availSet[d.Format(gnsssync.DateLayout)] = true
+	}
+	// Drop pending days that have already been rotated off the receiver.
+	for pStr := range s.pendingDays {
+		if !availSet[pStr] {
+			delete(s.pendingDays, pStr)
+		}
+	}
+
+	var days []time.Time
+	var olderPending []time.Time
+	for _, d := range availDays {
+		dayStr := d.Format(gnsssync.DateLayout)
+		if !tailFrom.IsZero() && d.Before(tailFrom) {
+			if s.pendingDays[dayStr] {
+				days = append(days, d)
+				olderPending = append(olderPending, d)
+			}
+			continue
+		}
+		days = append(days, d)
+	}
+
+	if len(olderPending) > 0 {
+		if err := s.mergeManifestForDays(ctx, olderPending, manifest); err != nil {
+			return err
+		}
+	}
+
+	if !tailFrom.IsZero() {
+		s.replaceConfirmedRange(tailFrom.Format(gnsssync.DateLayout), latestDay.Format(gnsssync.DateLayout), manifest)
+	} else {
+		s.replaceConfirmedRange("", "", manifest)
+	}
+
+	uploaded, firstErr := s.syncDays(ctx, days, manifest)
+	s.pruneConfirmed(today.AddDate(0, 0, -confirmedRetainDays))
+
+	if uploaded > 0 {
+		s.logger.Info("GNSS reconcile cycle uploaded files",
+			"uploaded", uploaded,
+			"from", days[0].Format(gnsssync.DateLayout),
+			"to", days[len(days)-1].Format(gnsssync.DateLayout),
+		)
+	}
+	return firstErr
+}
+
+func (s *Syncer) routineOnce(ctx context.Context, today time.Time) error {
+	yesterday := today.AddDate(0, 0, -1)
+	dayMap := map[string]time.Time{
+		yesterday.Format(gnsssync.DateLayout): yesterday,
+		today.Format(gnsssync.DateLayout):     today,
+	}
+	for pStr := range s.pendingDays {
+		if pDay, err := gnsssync.ParseDate(pStr); err == nil {
+			dayMap[pStr] = pDay
+		} else {
+			delete(s.pendingDays, pStr)
+		}
+	}
+
+	days := make([]time.Time, 0, len(dayMap))
+	for _, d := range dayMap {
+		days = append(days, d)
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i].Before(days[j]) })
+
+	uploaded, firstErr := s.syncDays(ctx, days, s.confirmed)
+	s.pruneConfirmed(today.AddDate(0, 0, -confirmedRetainDays))
+
+	if uploaded > 0 {
+		s.logger.Info("GNSS routine cycle uploaded files",
+			"uploaded", uploaded,
+			"from", days[0].Format(gnsssync.DateLayout),
+			"to", days[len(days)-1].Format(gnsssync.DateLayout),
+		)
+	}
+	return firstErr
+}
+
+func (s *Syncer) syncDays(ctx context.Context, days []time.Time, known map[string]int64) (int, error) {
 	var firstErr error
 	uploaded := 0
 
-	// Process newest days first so recent hours arrive before historical backfill.
-	for day := today; !day.Before(fromDay); day = day.AddDate(0, 0, -1) {
+	for _, day := range days {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return uploaded, ctx.Err()
 		}
-
 		dayStr := day.Format(gnsssync.DateLayout)
-		isStablePastDay := day.Before(yesterday)
-		if isStablePastDay && s.completedDays[dayStr] {
-			continue
-		}
 
 		entries, scanInProg, listErr := s.trimble.ListDay(ctx, day)
 		if listErr != nil {
 			s.logger.Warn("Failed listing GNSS day on receiver", "date", dayStr, "error", listErr)
+			s.pendingDays[dayStr] = true
 			if firstErr == nil {
 				firstErr = listErr
 			}
@@ -231,123 +371,171 @@ func (s *Syncer) SyncOnce(ctx context.Context, deep bool) error {
 		}
 		if scanInProg {
 			s.logger.Warn("Receiver filesystem scan in progress, pausing GNSS sync cycle", "date", dayStr)
-			return errReceiverScanning
+			return uploaded, errReceiverScanning
 		}
 
 		dayOK := true
 		for _, entry := range entries {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return uploaded, ctx.Err()
 			}
 
 			t04Key := gnsssync.ManifestKey(dayStr, entry.Name)
-			if manifest[t04Key] != entry.Size {
-				data, dlErr := s.trimble.DownloadT04(ctx, day, entry)
-				if dlErr != nil {
-					s.logger.Warn("Failed downloading T04 from receiver", "date", dayStr, "file", entry.Name, "error", dlErr)
+			if known[t04Key] != entry.Size {
+				if syncErr := s.syncOneFile(ctx, dayStr, entry.Name, "application/octet-stream", "T04", known, func(ctx context.Context) ([]byte, error) {
+					return s.trimble.DownloadT04(ctx, day, entry)
+				}); syncErr != nil {
 					dayOK = false
 					if firstErr == nil {
-						firstErr = dlErr
+						firstErr = syncErr
 					}
 					continue
 				}
-				if upErr := s.uploadFile(ctx, dayStr, entry.Name, "application/octet-stream", data); upErr != nil {
-					s.logger.Warn("Failed uploading T04 to server", "date", dayStr, "file", entry.Name, "error", upErr)
-					dayOK = false
-					if firstErr == nil {
-						firstErr = upErr
-					}
-					continue
-				}
-				manifest[t04Key] = int64(len(data))
 				uploaded++
-				s.logger.Info("Uploaded GNSS T04", "date", dayStr, "file", entry.Name, "size", len(data))
 			}
 
 			if s.cfg.UploadRinex {
 				zipName := strings.TrimSuffix(entry.Name, ".T04") + ".zip"
 				zipKey := gnsssync.ManifestKey(dayStr, zipName)
-				if manifest[zipKey] <= 0 {
-					zdata, dlErr := s.trimble.DownloadRinexZip(ctx, day, entry.Name, s.cfg.RinexVersion)
-					if dlErr != nil {
-						s.logger.Warn("Failed downloading RINEX zip from receiver", "date", dayStr, "file", zipName, "error", dlErr)
+				if known[zipKey] <= 0 {
+					if syncErr := s.syncOneFile(ctx, dayStr, zipName, "application/zip", "RINEX zip", known, func(ctx context.Context) ([]byte, error) {
+						return s.trimble.DownloadRinexZip(ctx, day, entry.Name, s.cfg.RinexVersion)
+					}); syncErr != nil {
 						dayOK = false
 						if firstErr == nil {
-							firstErr = dlErr
+							firstErr = syncErr
 						}
 						continue
 					}
-					if upErr := s.uploadFile(ctx, dayStr, zipName, "application/zip", zdata); upErr != nil {
-						s.logger.Warn("Failed uploading RINEX zip to server", "date", dayStr, "file", zipName, "error", upErr)
-						dayOK = false
-						if firstErr == nil {
-							firstErr = upErr
-						}
-						continue
-					}
-					manifest[zipKey] = int64(len(zdata))
 					uploaded++
-					s.logger.Info("Uploaded GNSS RINEX zip", "date", dayStr, "file", zipName, "size", len(zdata))
 				}
 			}
 		}
 
-		if isStablePastDay && dayOK {
-			s.completedDays[dayStr] = true
+		if dayOK {
+			delete(s.pendingDays, dayStr)
+		} else {
+			s.pendingDays[dayStr] = true
 		}
 	}
-
-	s.pruneCompletedCache(today.AddDate(0, 0, -(s.cfg.LookbackDays + 7)))
-
-	if uploaded > 0 {
-		s.logger.Info("GNSS sync cycle uploaded files", "deep", deep, "uploaded", uploaded, "from", fromStr, "to", toStr)
-	}
-	return firstErr
+	return uploaded, firstErr
 }
 
-func (s *Syncer) pruneCompletedCache(cutoff time.Time) {
+// mergeManifestForDays fetches explicit server manifests covering the sorted days
+// slice in chunks of at most gnsssync.MaxManifestDays and merges them into dst.
+func (s *Syncer) mergeManifestForDays(ctx context.Context, days []time.Time, dst map[string]int64) error {
+	i := 0
+	for i < len(days) {
+		start := days[i]
+		limit := start.AddDate(0, 0, gnsssync.MaxManifestDays-1)
+		end := start
+		j := i + 1
+		for j < len(days) && !days[j].After(limit) {
+			end = days[j]
+			j++
+		}
+		fromStr := start.Format(gnsssync.DateLayout)
+		toStr := end.Format(gnsssync.DateLayout)
+		resp, err := s.fetchManifest(ctx, fromStr, toStr)
+		if err != nil {
+			return fmt.Errorf("fetch gnss manifest %s..%s: %w", fromStr, toStr, err)
+		}
+		for k, v := range resp.Files {
+			dst[k] = v
+		}
+		s.replaceConfirmedRange(fromStr, toStr, resp.Files)
+		i = j
+	}
+	return nil
+}
+
+func (s *Syncer) replaceConfirmedRange(fromStr, toStr string, manifest map[string]int64) {
+	if fromStr != "" && toStr != "" {
+		for key := range s.confirmed {
+			dayStr, _, ok := strings.Cut(key, "/")
+			if !ok || dayStr < fromStr || dayStr > toStr {
+				continue
+			}
+			curSize, stillPresent := manifest[key]
+			if !stillPresent || curSize <= 0 {
+				delete(s.confirmed, key)
+			}
+		}
+	}
+	for key, size := range manifest {
+		if size > 0 {
+			s.confirmed[key] = size
+		}
+	}
+}
+
+func (s *Syncer) syncOneFile(
+	ctx context.Context,
+	dayStr, name, contentType, label string,
+	known map[string]int64,
+	download func(context.Context) ([]byte, error),
+) error {
+	data, dlErr := download(ctx)
+	if dlErr != nil {
+		s.logger.Warn("Failed downloading "+label+" from receiver", "date", dayStr, "file", name, "error", dlErr)
+		return dlErr
+	}
+	if upErr := s.uploadFile(ctx, dayStr, name, contentType, data); upErr != nil {
+		s.logger.Warn("Failed uploading "+label+" to server", "date", dayStr, "file", name, "error", upErr)
+		return upErr
+	}
+	key := gnsssync.ManifestKey(dayStr, name)
+	size := int64(len(data))
+	known[key] = size
+	s.confirmed[key] = size
+	s.logger.Info("Uploaded GNSS "+label, "date", dayStr, "file", name, "size", size)
+	return nil
+}
+
+func (s *Syncer) pruneConfirmed(cutoff time.Time) {
 	cutoffStr := cutoff.Format(gnsssync.DateLayout)
-	for dayStr := range s.completedDays {
-		if dayStr < cutoffStr {
-			delete(s.completedDays, dayStr)
+	for key := range s.confirmed {
+		dayStr, _, ok := strings.Cut(key, "/")
+		if !ok || (dayStr < cutoffStr && !s.pendingDays[dayStr]) {
+			delete(s.confirmed, key)
 		}
 	}
 }
 
-func (s *Syncer) fetchManifest(ctx context.Context, fromDate, toDate string) (map[string]int64, error) {
+func (s *Syncer) fetchManifest(ctx context.Context, fromDate, toDate string) (gnsssync.ManifestResponse, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, manifestTimeout)
 	defer cancel()
 
 	endpoint, err := gnsssync.ManifestURL(s.cfg.UploadBaseURL, fromDate, toDate)
 	if err != nil {
-		return nil, err
+		return gnsssync.ManifestResponse{}, err
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return gnsssync.ManifestResponse{}, err
 	}
 	req.Header.Set(gnsssync.HeaderStationIdentifier, s.cfg.StationIdentifier)
 	req.Header.Set("Authorization", "Bearer "+s.cfg.UploadToken)
 
 	resp, err := s.uploadHTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return gnsssync.ManifestResponse{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("manifest status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return gnsssync.ManifestResponse{}, fmt.Errorf("manifest status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var out gnsssync.ManifestResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode manifest: %w", err)
+		return gnsssync.ManifestResponse{}, fmt.Errorf("decode manifest: %w", err)
 	}
 	if out.Files == nil {
 		out.Files = make(map[string]int64)
 	}
-	return out.Files, nil
+	return out, nil
 }
 
 func (s *Syncer) uploadFile(ctx context.Context, dateStr, name, contentType string, data []byte) error {

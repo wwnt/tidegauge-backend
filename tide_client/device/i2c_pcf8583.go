@@ -53,11 +53,11 @@ func (pcf8583) NewI2CDevice(bus i2c.Bus, rawConf json.RawMessage) common.StringM
 				slog.Error("Failed to reset PCF8583 counter, next reading will include this period again", "item_name", conf.ItemName, "error", err)
 			}
 		}
-		// The hardware counter increments twice per mechanical tip, so the code converts count to rainfall with 0.2 mm/tip.
+		// The hardware counter increments once per mechanical tip; each tip equals 0.2 mm.
 		return new(float64(cnt*2) / 10)
 	}
 	AddCronJobWithOneItem(conf.Cron, conf.ItemName, job)
-	return common.StringMapMap{conf.DeviceName: map[string]string{"pcf8583_counter": conf.ItemName}}
+	return common.StringMapMap{conf.DeviceName: map[string]string{"rain_volume": conf.ItemName}}
 }
 
 const (

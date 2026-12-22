@@ -66,9 +66,9 @@ Authorization: Bearer <access_token>
   {
     "id": 12,
     "station_id": "1048a910-2a2b-11eb-9abd-d89ef3266df6",
-    "name": "location1_rain_gauge",
+    "name": "rain_volume",
     "type": "rain_volume",
-    "device_name": "地点1雨量",
+    "device_name": "RG13",
     "status": "NoStatus",
     "status_changed_at": 1729589919395,
     "available": true

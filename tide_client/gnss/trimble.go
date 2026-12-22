@@ -41,9 +41,14 @@ type TrimbleClient struct {
 }
 
 type xmlDirectory struct {
-	Path       string    `xml:"path"`
-	ScanInProg int       `xml:"fScanInProg"`
-	Files      []xmlFile `xml:"file"`
+	Path       string      `xml:"path"`
+	ScanInProg int         `xml:"fScanInProg"`
+	Subdirs    []xmlSubdir `xml:"subdir"`
+	Files      []xmlFile   `xml:"file"`
+}
+
+type xmlSubdir struct {
+	Name string `xml:"name"`
 }
 
 type xmlFile struct {
@@ -80,6 +85,10 @@ func (c *TrimbleClient) maxBytes() int64 {
 	return gnsssync.DefaultMaxFileBytes
 }
 
+func (c *TrimbleClient) sessionPath() string {
+	return "/Internal/" + c.Session
+}
+
 func (c *TrimbleClient) dayPath(day time.Time) string {
 	d := day.UTC()
 	return fmt.Sprintf("/Internal/%s/%04d/%02d/%02d", c.Session, d.Year(), d.Month(), d.Day())
@@ -96,38 +105,154 @@ func (c *TrimbleClient) newRequest(ctx context.Context, rawURL string) (*http.Re
 	return req, nil
 }
 
-// ListDay queries Trimble's fileManager.xml for all completed .T04 files on a UTC day,
-// returning them sorted newest-first. When scanInProg is true, the receiver is scanning
-// internal storage after reboot and the caller should retry later.
-func (c *TrimbleClient) ListDay(ctx context.Context, day time.Time) (files []FileEntry, scanInProg bool, err error) {
+func (c *TrimbleClient) listDirectory(ctx context.Context, dirPath string) (xmlDirectory, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, defaultListTimeout)
 	defer cancel()
 
-	dirPath := c.dayPath(day)
 	endpoint := strings.TrimRight(c.BaseURL, "/") + "/xml/dynamic/fileManager.xml?listDirectory=" + url.QueryEscape(dirPath)
 	req, err := c.newRequest(reqCtx, endpoint)
 	if err != nil {
-		return nil, false, err
+		return xmlDirectory{}, err
 	}
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, false, err
+		return xmlDirectory{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("trimble list %s: unexpected status %d", dirPath, resp.StatusCode)
+		return xmlDirectory{}, fmt.Errorf("trimble list %s: unexpected status %d", dirPath, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, false, fmt.Errorf("read trimble list %s: %w", dirPath, err)
+		return xmlDirectory{}, fmt.Errorf("read trimble list %s: %w", dirPath, err)
 	}
 
 	var dir xmlDirectory
 	if err := xml.Unmarshal(body, &dir); err != nil {
-		return nil, false, fmt.Errorf("parse trimble list %s: %w", dirPath, err)
+		return xmlDirectory{}, fmt.Errorf("parse trimble list %s: %w", dirPath, err)
+	}
+	return dir, nil
+}
+
+func parseFixedDigits(s string, width int) (int, bool) {
+	if len(s) != width {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < width; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
+}
+
+// ListYears lists the 4-digit UTC year directories under /Internal/<session> sorted ascending.
+func (c *TrimbleClient) ListYears(ctx context.Context) (years []int, scanInProg bool, err error) {
+	dir, err := c.listDirectory(ctx, c.sessionPath())
+	if err != nil {
+		return nil, false, err
+	}
+	if dir.ScanInProg != 0 {
+		return nil, true, nil
+	}
+	for _, sub := range dir.Subdirs {
+		y, ok := parseFixedDigits(strings.TrimSpace(sub.Name), 4)
+		if !ok || y < 2000 || y > 2100 {
+			continue
+		}
+		years = append(years, y)
+	}
+	sort.Ints(years)
+	return years, false, nil
+}
+
+// ListDaysFromYears walks /Internal/<session>/<YYYY>/<MM> for years >= minDay.Year()
+// and returns all existing UTC day directories >= minDay sorted ascending (oldest-first).
+// When minDay is zero, all existing days on the receiver are returned.
+func (c *TrimbleClient) ListDaysFromYears(ctx context.Context, years []int, minDay time.Time) (days []time.Time, scanInProg bool, err error) {
+	hasMin := !minDay.IsZero()
+	if hasMin {
+		minDay = time.Date(minDay.UTC().Year(), minDay.UTC().Month(), minDay.UTC().Day(), 0, 0, 0, 0, time.UTC)
+	}
+
+	for _, y := range years {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		if hasMin && y < minDay.Year() {
+			continue
+		}
+
+		yearDir, err := c.listDirectory(ctx, fmt.Sprintf("%s/%04d", c.sessionPath(), y))
+		if err != nil {
+			return nil, false, err
+		}
+		if yearDir.ScanInProg != 0 {
+			return nil, true, nil
+		}
+
+		var months []int
+		for _, sub := range yearDir.Subdirs {
+			m, ok := parseFixedDigits(strings.TrimSpace(sub.Name), 2)
+			if !ok || m < 1 || m > 12 {
+				continue
+			}
+			if hasMin && y == minDay.Year() && time.Month(m) < minDay.Month() {
+				continue
+			}
+			months = append(months, m)
+		}
+		sort.Ints(months)
+
+		for _, m := range months {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			monthDir, err := c.listDirectory(ctx, fmt.Sprintf("%s/%04d/%02d", c.sessionPath(), y, m))
+			if err != nil {
+				return nil, false, err
+			}
+			if monthDir.ScanInProg != 0 {
+				return nil, true, nil
+			}
+
+			var dayNums []int
+			for _, sub := range monthDir.Subdirs {
+				d, ok := parseFixedDigits(strings.TrimSpace(sub.Name), 2)
+				if !ok || d < 1 || d > 31 {
+					continue
+				}
+				dayNums = append(dayNums, d)
+			}
+			sort.Ints(dayNums)
+
+			for _, d := range dayNums {
+				cand := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
+				if cand.Year() != y || int(cand.Month()) != m || cand.Day() != d {
+					continue
+				}
+				if hasMin && cand.Before(minDay) {
+					continue
+				}
+				days = append(days, cand)
+			}
+		}
+	}
+	return days, false, nil
+}
+
+// ListDay queries Trimble's fileManager.xml for all completed .T04 files on a UTC day,
+// returning them sorted oldest-first. When scanInProg is true, the receiver is scanning
+// internal storage after reboot and the caller should retry later.
+func (c *TrimbleClient) ListDay(ctx context.Context, day time.Time) (files []FileEntry, scanInProg bool, err error) {
+	dir, err := c.listDirectory(ctx, c.dayPath(day))
+	if err != nil {
+		return nil, false, err
 	}
 	if dir.ScanInProg != 0 {
 		return nil, true, nil
@@ -149,7 +274,7 @@ func (c *TrimbleClient) ListDay(ctx context.Context, day time.Time) (files []Fil
 		})
 	}
 	sort.Slice(files, func(i, j int) bool {
-		return files[i].Name > files[j].Name
+		return files[i].Name < files[j].Name
 	})
 	return files, false, nil
 }

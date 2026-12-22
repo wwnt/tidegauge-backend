@@ -163,6 +163,14 @@ func TestURLBuilders(t *testing.T) {
 		t.Fatalf("ManifestURL = %q, want %q", mURL, want)
 	}
 
+	tailURL, err := ManifestURL("https://oceans.navi-tech.net/api/", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "https://oceans.navi-tech.net/api/sync/gnss/manifest"; tailURL != want {
+		t.Fatalf("tail ManifestURL = %q, want %q", tailURL, want)
+	}
+
 	uURL, err := UploadURL("https://oceans.navi-tech.net/api", "2026-12-02", "NG01202612021400A.T04")
 	if err != nil {
 		t.Fatal(err)

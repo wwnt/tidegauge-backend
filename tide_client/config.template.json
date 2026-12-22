@@ -36,8 +36,7 @@
 			"upload_url": "",
 			"station_identifier": "",
 			"upload_token": "",
-			"poll_interval_sec": 300,
-			"lookback_days": 30
+			"poll_interval_sec": 300
 		}
 	},
 	"cameras": {

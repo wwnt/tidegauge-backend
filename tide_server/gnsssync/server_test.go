@@ -330,3 +330,68 @@ func TestServer_UploadMissingContentLengthRejected(t *testing.T) {
 		t.Fatalf("status = %d, want 411", w.Code)
 	}
 }
+
+func TestServer_TailManifestFindsLatestDateAcrossYearsAndMonths(t *testing.T) {
+	root := t.TempDir()
+	s := &Server{
+		StorageRoot: root,
+		Stations:    map[string]StationPolicy{"santamaria": {Dir: "SantaMaria", Token: "tok"}},
+	}
+
+	fetchTail := func() shared.ManifestResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, shared.ManifestPath, nil)
+		req.Header.Set(shared.HeaderStationIdentifier, "santamaria")
+		req.Header.Set("Authorization", "Bearer tok")
+		w := httptest.NewRecorder()
+		s.ManifestHandler(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("tail manifest status = %d, body = %q", w.Code, w.Body.String())
+		}
+		var out shared.ManifestResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Empty station returns empty latest_date and empty files.
+	empty := fetchTail()
+	if empty.LatestDate != "" || len(empty.Files) != 0 {
+		t.Fatalf("empty station tail = %+v, want empty latest_date and files", empty)
+	}
+
+	// 2. Populate files across multiple years/months (including Month.Sep vs Month.Dec where
+	// lexicographical order differs from calendar order), plus stray files and a newer empty/tmp-only day.
+	stationRoot := filepath.Join(root, "SantaMaria")
+	write := func(rel, content string) {
+		p := filepath.Join(stationRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("hi.txt", "stray")
+	write("pack.py", "# stray")
+	write("RefData.25/Month.Sep/Day.30/PT03202509300800A.T04", "old-sep")
+	write("RefData.26/Month.Sep/Day.10/PT03202609100800A.T04", "sep")
+	write("RefData.26/Month.Dec/Day.01/PT03202612010800A.T04", "dec01")
+	write("RefData.26/Month.Dec/Day.02/PT03202612020800A.T04", "dec02-t04")
+	// Day.03 only has an orphan .tmp file and must NOT be treated as latest_date.
+	write("RefData.26/Month.Dec/Day.03/.PT03202612030800A.T04.orphan.tmp", "tmp")
+
+	tail := fetchTail()
+	if tail.LatestDate != "2026-12-02" {
+		t.Fatalf("LatestDate = %q, want 2026-12-02", tail.LatestDate)
+	}
+	if tail.From != "2026-12-01" || tail.To != "2026-12-02" {
+		t.Fatalf("From/To = %q/%q, want 2026-12-01/2026-12-02", tail.From, tail.To)
+	}
+	if len(tail.Files) != 2 ||
+		tail.Files["2026-12-01/PT03202612010800A.T04"] != int64(len("dec01")) ||
+		tail.Files["2026-12-02/PT03202612020800A.T04"] != int64(len("dec02-t04")) {
+		t.Fatalf("unexpected tail files: %+v", tail.Files)
+	}
+}

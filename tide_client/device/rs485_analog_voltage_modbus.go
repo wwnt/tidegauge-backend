@@ -41,7 +41,7 @@ func (analogVoltageModbus) NewBusDevice(bus *connwrap.Bus, rawConf json.RawMessa
 		return &value
 	}
 	AddCronJobWithOneItem(conf.Cron, conf.ItemName, job)
-	return common.StringMapMap{conf.DeviceName: {"rain_intensity": conf.ItemName}}
+	return common.StringMapMap{conf.DeviceName: {"rain_detector_voltage": conf.ItemName}}
 }
 
 func decodeAnalogVoltageModbusValue(results []byte) (float64, error) {

@@ -145,9 +145,8 @@ over HTTPS without writing to the Raspberry Pi's local disk. Disabled when `url`
   Useful for relayed stations that upload GNSS files directly to the central server.
 - `station_identifier`: Optional `X-Station-Identifier` for GNSS uploads; defaults to top-level `identifier`.
 - `upload_token`: Optional Bearer token for GNSS uploads; defaults to top-level `token`.
-- `poll_interval_sec`: Polling interval in seconds for checking today and yesterday UTC (default `300`).
-- `lookback_days`: UTC lookback window in days used on startup, once every 24h, and after transient failures
-  to reconcile against the server manifest (default `30`, max `366`).
+- `poll_interval_sec`: Polling interval in seconds for checking the local receiver (default `300`).
+- `lookback_days`: Deprecated and ignored (retained only for backward compatibility with older configs). Backfill now starts automatically from the server's latest stored date (intersected with the dates still retained on the receiver) and uploads oldest-first without a fixed 30-day cap.
 
 ## cameras
 
@@ -290,7 +289,7 @@ It reuses the `uart-rs485` transport and can host multiple Modbus RTU devices on
 Each item in `config[]` is dispatched by [`tide_client/device/transport_uart_rs485.go`](../../tide_client/device/transport_uart_rs485.go).
 
 `ANALOG-VOLTAGE-MODBUS` reads one input register with Modbus function `0x04` from register `0`, decodes the `uint16`
-payload, and publishes the result as `rain_intensity`.
+payload, and publishes the result as `rain_detector_voltage`.
 
 # devices_gpio.json
 

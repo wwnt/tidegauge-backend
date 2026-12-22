@@ -41,7 +41,6 @@ func startGnssSync(lc *lifecycle.Lifecycle) {
 		StationIdentifier: firstNonEmpty(rc.StationIdentifier, global.Config.Identifier),
 		UploadToken:       firstNonEmpty(rc.UploadToken, global.Config.Token),
 		PollInterval:      time.Duration(rc.PollIntervalSec) * time.Second,
-		LookbackDays:      rc.LookbackDays,
 	}, slog.Default())
 	if err != nil {
 		// Log configuration errors without aborting tide sensor sampling.
