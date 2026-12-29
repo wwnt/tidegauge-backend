@@ -631,3 +631,17 @@ func TestSyncer_BrandNewServerSyncsAllReceiverDaysAndDropsRotatedPendingDay(t *t
 		}
 	}
 }
+
+func TestUploadHTTPClientNoResponseHeaderTimeout(t *testing.T) {
+	c := newUploadHTTPClient()
+	if c.Timeout != 0 {
+		t.Fatalf("upload http client Timeout = %v, want 0 (bounded per-request via context)", c.Timeout)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("upload transport ResponseHeaderTimeout = %v, want 0 so slow WAN PUTs >60s are not prematurely aborted", tr.ResponseHeaderTimeout)
+	}
+}

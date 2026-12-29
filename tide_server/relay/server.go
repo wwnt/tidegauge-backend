@@ -33,6 +33,7 @@ type ConfigItem struct {
 	Name       string    `json:"name"`
 	Type       string    `json:"type"`
 	DeviceName string    `json:"device_name"`
+	IsGPIO     bool      `json:"is_gpio,omitempty"`
 }
 
 // ConfigStation carries pure station configuration metadata (no live status) for GET /relay/config.
@@ -89,70 +90,29 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 		dataDelay = s.DataDelaySec()
 	}
 
-	syncState, latestDataSeq, latestStatusSeq, err := db.GetSyncStateAndLatestSeqs(dataDelay)
+	snapData, err := db.QueryRelayConfigSnapshot(username, isAdmin, dataDelay)
 	if err != nil {
-		s.log().Error("relay config: get sync_state and latest feed seqs failed", "error", err)
+		s.log().Error("relay config: query config snapshot failed", "username", username, "error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	stationsFull, err := db.GetStationsFullInfo()
-	if err != nil {
-		s.log().Error("relay config: get stations full info failed", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	deviceRecords, err := db.GetDeviceRecords()
-	if err != nil {
-		s.log().Error("relay config: get device records failed", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	localAvail, err := db.GetAvailableItems()
-	if err != nil {
-		s.log().Error("relay config: get available items failed", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	var permitted map[uuid.UUID]map[string]struct{}
+	deviceRecords := snapData.DeviceRecords
 	if !isAdmin {
-		if s.Auth.Permission == nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		rawPerms, err := s.Auth.Permission.GetPermissions(username)
-		if err != nil {
-			s.log().Error("relay config: get permissions failed", "username", username, "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		permitted = make(map[uuid.UUID]map[string]struct{}, len(rawPerms))
-		for stationID, items := range rawPerms {
-			if len(items) == 0 {
-				continue
-			}
-			set := make(map[string]struct{}, len(items))
-			for _, name := range items {
-				set[name] = struct{}{}
-			}
-			permitted[stationID] = set
-		}
-
 		filteredRecords := make([]db.DeviceRecord, 0, len(deviceRecords))
 		for _, dr := range deviceRecords {
-			if len(permitted[dr.StationId]) > 0 {
+			if len(snapData.Permitted[dr.StationId]) > 0 {
 				filteredRecords = append(filteredRecords, dr)
 			}
 		}
 		deviceRecords = filteredRecords
 	}
 
-	configStations := make([]ConfigStation, 0, len(stationsFull))
-	for _, st := range stationsFull {
+	configStations := make([]ConfigStation, 0, len(snapData.Stations))
+	for _, st := range snapData.Stations {
 		var allowedItems map[string]struct{}
 		if !isAdmin {
-			allowedItems = permitted[st.Id]
+			allowedItems = snapData.Permitted[st.Id]
 			if len(allowedItems) == 0 {
 				continue
 			}
@@ -169,6 +129,7 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 				Name:       it.Name,
 				Type:       it.Type,
 				DeviceName: it.DeviceName,
+				IsGPIO:     it.Status == common.NoStatus || it.Type == "gpio_state",
 			})
 		}
 		configStations = append(configStations, ConfigStation{
@@ -183,9 +144,9 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	avail := make(common.UUIDStringsMap)
-	for _, si := range localAvail {
+	for _, si := range snapData.Available {
 		if !isAdmin {
-			if _, ok := permitted[si.StationId][si.ItemName]; !ok {
+			if _, ok := snapData.Permitted[si.StationId][si.ItemName]; !ok {
 				continue
 			}
 		}
@@ -193,10 +154,10 @@ func (s *Server) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := ConfigSnapshot{
-		LogID:           syncState.LogID,
-		ConfigVersion:   syncState.ConfigVersion,
-		LatestDataSeq:   latestDataSeq,
-		LatestStatusSeq: latestStatusSeq,
+		LogID:           snapData.SyncState.LogID,
+		ConfigVersion:   snapData.SyncState.ConfigVersion,
+		LatestDataSeq:   snapData.LatestDataSeq,
+		LatestStatusSeq: snapData.LatestStatusSeq,
 		Stations:        configStations,
 		DeviceRecords:   deviceRecords,
 		Available:       avail,
@@ -253,6 +214,7 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+	var initialLogID uuid.UUID
 
 	for {
 		var waitCh <-chan struct{}
@@ -268,11 +230,16 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if initialLogID == uuid.Nil {
+			initialLogID = page.SyncState.LogID
+		}
 
-		hasPayload := len(page.Columns) > 0 || len(page.StatusEvents) > 0 || page.NextDataSeq > dataAfter || page.NextStatusSeq > statusAfter
+		hasVisiblePayload := len(page.Columns) > 0 || len(page.StatusEvents) > 0
+		hasMore := page.DataHasMore || page.StatusHasMore
 		cfgChanged := clientCfgVer > 0 && page.SyncState.ConfigVersion != clientCfgVer
+		logChanged := page.SyncState.LogID != initialLogID
 
-		if hasPayload || cfgChanged || waitSec == 0 || time.Now().After(deadline) {
+		if hasVisiblePayload || hasMore || cfgChanged || logChanged || waitSec == 0 || waitCh == nil || time.Now().After(deadline) {
 			encoded, err := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
 				LogID:         page.SyncState.LogID,
 				ConfigVersion: page.SyncState.ConfigVersion,
@@ -293,8 +260,13 @@ func (s *Server) FeedHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Fold cursor advances caused solely by unauthorized rows within the long-poll window
+		// so irrelevant station writes do not interrupt long-polls with empty frames.
+		dataAfter = page.NextDataSeq
+		statusAfter = page.NextStatusSeq
+
 		remaining := time.Until(deadline)
-		if remaining <= 0 || waitCh == nil {
+		if remaining <= 0 {
 			waitSec = 0
 			continue
 		}

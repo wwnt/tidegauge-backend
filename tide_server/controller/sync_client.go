@@ -17,6 +17,10 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
+const upstreamAvailableClearFailures = 2
+
+var upstreamRetryInterval = 10 * time.Second
+
 // recvConnections holds active upstream sync states and legacy v1 station yamux sessions.
 var recvConnections sync.Map
 
@@ -25,6 +29,7 @@ type upstreamSyncState struct {
 	httpClient *upstreamauth.Client
 	ctx        context.Context
 	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 func startSync(lc *lifecycle.Lifecycle, upstreamCfg db.Upstream) {
@@ -51,10 +56,12 @@ func startSync(lc *lifecycle.Lifecycle, upstreamCfg db.Upstream) {
 		httpClient: authClient,
 		ctx:        ctx,
 		cancel:     cancel,
+		done:       make(chan struct{}),
 	}
 	recvConnections.Store(upstreamCfg.Id, upstream)
 
 	run := func(context.Context) {
+		defer close(upstream.done)
 		defer cancel()
 		fetchUpstreamLoop(upstream)
 	}
@@ -65,49 +72,87 @@ func startSync(lc *lifecycle.Lifecycle, upstreamCfg db.Upstream) {
 	go run(ctx)
 }
 
+// stopUpstreamSync cancels an active upstream sync loop (if any) and waits for its goroutine
+// to finish cleanup. Callers must not hold editMu because the sync loop acquires editMu while
+// applying configuration snapshots.
+func stopUpstreamSync(upstreamID int) {
+	value, ok := recvConnections.LoadAndDelete(upstreamID)
+	if !ok {
+		return
+	}
+	old, ok := value.(*upstreamSyncState)
+	if !ok {
+		return
+	}
+	if old.cancel != nil {
+		old.cancel()
+	}
+	if old.done != nil {
+		<-old.done
+	}
+}
+
+func clearUpstreamAvailable(upstreamID int) {
+	n, err := db.RemoveAvailableByUpstreamId(upstreamID)
+	if err != nil {
+		slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstreamID, "error", err)
+		return
+	}
+	if n > 0 {
+		bumpConfigAndNotify()
+	}
+}
+
 func fetchUpstreamLoop(upstream *upstreamSyncState) {
+	consecutiveFailures := 0
 	for {
 		if upstream.httpClient != nil {
 			started := time.Now()
 			err := relay.RunDownstreamSync(upstream.ctx, relay.DownstreamConfig{
-				UpstreamID: upstream.config.Id,
-				BaseURL:    upstream.config.Url,
-				AuthClient: upstream.httpClient,
-				EditLock:   &editMu,
-				Notifier:   relayDownstreamNotifier{},
-				Logger:     slog.Default(),
+				UpstreamID:  upstream.config.Id,
+				BaseURL:     upstream.config.Url,
+				AuthClient:  upstream.httpClient,
+				EditLock:    &editMu,
+				Notifier:    relayDownstreamNotifier{},
+				OnConnected: func() { consecutiveFailures = 0 },
+				Logger:      slog.Default(),
 			})
 			dur := time.Since(started).Round(time.Millisecond)
 			if err == nil || errors.Is(err, context.Canceled) {
-				if availErr := db.RemoveAvailableByUpstreamId(upstream.config.Id); availErr != nil {
-					slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", availErr)
-				} else {
-					bumpConfigAndNotify()
-				}
+				clearUpstreamAvailable(upstream.config.Id)
 				if upstream.ctx.Err() != nil {
 					return
 				}
 			} else if errors.Is(err, relay.ErrRelayUnsupported) {
+				consecutiveFailures = 0
 				slog.Info("Upstream does not expose HTTP relay, falling back to legacy v1", "upstream_id", upstream.config.Id, "url", upstream.config.Url)
 				dialUpstream(upstream)
 			} else {
+				consecutiveFailures++
 				slog.Warn("Upstream HTTP relay sync disconnected, retrying",
 					"upstream_id", upstream.config.Id,
 					"url", upstream.config.Url,
 					"duration", dur,
+					"consecutive_failures", consecutiveFailures,
 					"error", err,
 				)
-				if availErr := db.RemoveAvailableByUpstreamId(upstream.config.Id); availErr != nil {
-					slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", availErr)
-				} else {
-					bumpConfigAndNotify()
+				// Keep items marked available across a single transient disconnect/EOF so
+				// brief network jitters or upstream restarts do not flap availability or bump
+				// config_version. Clear only after consecutive failures confirm an outage.
+				if consecutiveFailures >= upstreamAvailableClearFailures {
+					clearUpstreamAvailable(upstream.config.Id)
 				}
 			}
 		}
 
+		if upstream.ctx.Err() != nil {
+			return
+		}
+		timer := time.NewTimer(upstreamRetryInterval)
 		select {
-		case <-time.After(10 * time.Second):
+		case <-timer.C:
 		case <-upstream.ctx.Done():
+			timer.Stop()
 			return
 		}
 	}
@@ -171,11 +216,7 @@ func handleSyncClientConn(conn io.ReadWriteCloser, upstream *upstreamSyncState) 
 	defer func() {
 		slog.Debug("Sync client connection closed", "url", upstream.config.Url)
 		_ = session.Close()
-		if err = db.RemoveAvailableByUpstreamId(upstream.config.Id); err != nil {
-			slog.Error("Failed to remove available items by upstream ID", "upstream_id", upstream.config.Id, "error", err)
-		} else {
-			bumpConfigAndNotify()
-		}
+		clearUpstreamAvailable(upstream.config.Id)
 	}()
 
 	if upstream.ctx != nil {

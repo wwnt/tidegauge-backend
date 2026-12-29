@@ -1,13 +1,5 @@
 # 站点同步与服务器中继协议说明
 
-Purpose: document the unified SQLite/Postgres storage schema, binary columnar station sync (`POST /sync/station`), HTTP relay (`GET /relay/config` + `GET /relay/feed` + `POST /relay/backfill`), and temporary legacy v1 compatibility.
-
-Audience: developers working on `tide_client`, `tide_server`, wire encoding, or server migration.
-
-Related Docs: [Documentation index](../README.md), [tide_server guide](../../tide_server/README.md), [tide_client guide](../../tide_client/README.md)
-
----
-
 ## 一、总体架构与存储对称模型
 
 两端（站点 SQLite 与服务端 Postgres）共用同名的四张核心表：
@@ -66,14 +58,14 @@ Client (tide_client)                 Server (tide_server)
 
 下游以配置的账号登录上游 `/login` 获取 Bearer token 后，采用 **全局稳态流 + 按目标分域回补（Scoped Bootstrap）** 模型：
 
-1. `GET /relay/config`：纯配置元数据与游标水位快照（`log_id`, `config_version`, `latest_data_seq`, `latest_status_seq`, `stations`, `device_records`, `available`），在单一 `REPEATABLE READ` 只读快照中读取并遵守 `tide.data_delay_sec` 屏障、按调用者账号权限过滤，**不携带运行时 `status` / `status_changed_at`**（严格 CQRS）。
+1. `GET /relay/config`：纯配置元数据与游标水位快照（`log_id`, `config_version`, `latest_data_seq`, `latest_status_seq`, `stations`, `device_records`, `available`，其中 `stations[].items[]` 携带 `is_gpio` 标记以透传 GPIO 项），在单一 `REPEATABLE READ` 只读快照中读取并遵守 `tide.data_delay_sec` 屏障、按调用者账号权限过滤，**不携带运行时 `status` / `status_changed_at`**（严格 CQRS）。
 2. `POST /relay/backfill`（按目标分域回补，配合下游 `upstream_sync_scopes` 账本）：
    - 下游在 `upstream_sync_scopes(upstream_id, station_id, item_name, status_synced, data_synced)` 中持久化该上游已同步的目标清单（`item_name=''` 代表站点级状态）。每次拉取 `/relay/config` 后与账本对账：移除已被撤销的权限行（保证日后再授权时自动重新回补），并针对缺失目标发起按索引的分页回补。
    - 服务端完全无状态，在单一 `REPEATABLE READ` 只读快照内逐目标校验权限（若命中并发撤权返回 `403`，触发下游刷新 `/relay/config` 重试）与 `data_delay_sec` 延迟屏障，并将多个小目标打包进单次二进制 `RelayBackfill` 响应（微秒级 keyset 游标）：
      - `kind="status"`：按 `(changed_at ASC, seq ASC)` 命中 `status_events_lookup_idx` 反向索引扫描；下游同步排空后在 `db.IngestBackfill` 同事务内原子标记 `status_synced=true`，全部完成后向 `/ws/global` 下发单帧 `{"type": "Resync"}`。
      - `kind="data"`：按 `recorded_at ASC` 命中主键 `item_data_pkey` 扫描（天然升序最大化列式 delta-varint 压缩）；下游在单协程主循环中每轮交错拉取 1 页历史数据与 1 次非阻塞 `GET /relay/feed?wait=0`，既补齐新授权传感器的历史读数，又绝不阻塞其他站点的实时推送。
    - **冷启动、升级与重建策略**：新下游首次接入时默认（`BackfillFromZero=false`）将初始目标预设 `data_synced=true` 跳过多年历史读数，仅通过 `/relay/backfill` 完整重建状态时间轴；存量下游升级至带 `upstream_sync_scopes` 版本时对已有站点同样只补齐状态、不重拉全库旧读数；此后任何在线/离线动态新增授权均自动补齐完整状态与历史读数；若上游 `log_id` 变化（重建），清空该上游账本并全量重建。
-3. `GET /relay/feed?data_after=D&status_after=S&cfg_ver=V&wait=30&limit=1000`：稳态长轮询增量流，在单一 `REPEATABLE READ` 只读快照中读取 `sync_state`、二进制按列读数与状态事件（携带独立的 `DataHasMore` / `StatusHasMore` 标志），严格遵守权限表及上游 `tide.data_delay_sec` 延迟屏障；当响应中 `config_version` 变化时，下游立即重新拉取 `/relay/config` 并对账 `upstream_sync_scopes`。
+3. `GET /relay/feed?data_after=D&status_after=S&cfg_ver=V&wait=30&limit=1000`：稳态长轮询增量流，在单一 `REPEATABLE READ` 只读快照中读取 `sync_state`、二进制按列读数与状态事件（携带独立的 `DataHasMore` / `StatusHasMore` 标志），严格遵守权限表及上游 `tide.data_delay_sec` 延迟屏障；长轮询期间仅由无权限行引起的游标推进会在服务端原地折叠，不提前返回空包，直到出现可见数据/状态、配置变更、分页积压（`HasMore`）或 `wait` 到期才统一返回最新游标。当响应中 `config_version` 变化时，下游先重新拉取 `/relay/config` 并对账 `upstream_sync_scopes`（保持进行中的数据回补游标不重置），再落库该帧数据与状态，避免新授权站点触发外键冲突；纯游标推进空帧直接更新 `upstreams` 游标而不占用 `db.Ingest` 全局写锁。上游偶发单次断连不立即清空 `available` 或递增 `config_version`，仅在连续失败达到阈值确认断联时清理一次。
 4. **多级与冗余拓扑**：
    - 所有写入（站点推送、下游拉取、分域回补、v1 兼容接入）均经 `db.Ingest` / `db.IngestBackfill` 在事务开头获取 `pg_advisory_xact_lock`，确保 `seq` 分配顺序与提交顺序一致，并发下中继游标零漏行，且任意目标的回补扫描与稳态游标并集严格覆盖 100% 事件（含事后补传的旧时间戳事件）。
    - **历史落盘与实时推送分离（显式 Catch-up / Live 模式）**：`db.Ingest` 将新写入的历史行（`StatusEvents`，用于唤醒下游中继 `feedNotifier` 与区间统计）与实际单调推进了 `stations`/`items` 当前状态的终态（`AppliedStatuses`，每个 `(station_id, item_name)` 至多一条）分离。数据与状态补传或分域回补期间静默落盘不触发实时 WebSocket 推送；一旦状态追平或状态分域回补完成，立即向 `/ws/global` 广播单帧 `{"type": "Resync"}` 触发前端全量静默对账，随后实时状态与读数即刻恢复逐条推送。

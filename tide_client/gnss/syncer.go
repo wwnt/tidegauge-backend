@@ -69,9 +69,12 @@ func newUploadHTTPClient() *http.Client {
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		// Do not set ResponseHeaderTimeout: Linux TCP send buffers can accept an entire
+		// 2-3 MiB .T04 PUT body immediately, starting ResponseHeaderTimeout before the slow
+		// satellite/4G link finishes transmitting the bytes on the wire. Per-request context
+		// timeouts (manifestTimeout / defaultUploadTimeout) bound each operation instead.
+		IdleConnTimeout: 90 * time.Second,
 	}
 	return &http.Client{Transport: tr}
 }

@@ -3,6 +3,7 @@ package syncstation_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -225,13 +226,21 @@ func TestStationSessionUploadAckAndSnapshot(t *testing.T) {
 		}
 	}
 
-	// Verify station disconnect recorded a Disconnected event in status_events.
+	// Verify station disconnect recorded a Disconnected event in status_events with ms precision.
 	page, err := db.QueryStatusEvents(db.StatusEventFilter{
 		StationId: st.Id, Scope: "station", Limit: 10, IsAdmin: true,
 	})
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(page.Items), 2)
 	require.Equal(t, common.Disconnected, page.Items[0].Status)
+
+	var subMsCount int
+	err = db.TideDB.QueryRow(
+		`select count(*) from status_events where station_id = $1 and item_name = '' and changed_at != date_trunc('milliseconds', changed_at)`,
+		st.Id,
+	).Scan(&subMsCount)
+	require.NoError(t, err)
+	require.Zero(t, subMsCount, "station online/offline events must be truncated to millisecond precision")
 }
 
 func TestStationSyncTokenAuthAndSessionReplacement(t *testing.T) {
@@ -464,4 +473,116 @@ func TestStationMultiBatchCatchupSuppressesLiveAndFlushesResync(t *testing.T) {
 	require.Len(t, itemLive, 1)
 	require.Equal(t, common.Abnormal, itemLive[0].Status)
 	require.EqualValues(t, 3000, itemLive[0].ChangedAt.UnixMilli())
+}
+
+type chainedReplacementSyncer struct {
+	mu       sync.Mutex
+	calls    int
+	bEntered chan struct{}
+	bRelease chan struct{}
+}
+
+func (s *chainedReplacementSyncer) SyncStationInfo(stationID uuid.UUID, info common.StationInfoStruct) error {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+
+	switch call {
+	case 1:
+		return fakeInfoSyncer{}.SyncStationInfo(stationID, info)
+	case 2:
+		close(s.bEntered)
+		<-s.bRelease
+		return fakeInfoSyncer{}.SyncStationInfo(stationID, info)
+	default:
+		return errors.New("simulated info sync failure on C")
+	}
+}
+
+// Verifies chained A -> B -> C replacement where B replaces A, C replaces B before B completes
+// its handshake, and C fails before HelloAck: ownership of online/Normal state must propagate
+// through B to C so the station still transitions cleanly to Disconnected rather than sticking Normal.
+func TestStationChainedReplacementPreservesDisconnectOwnership(t *testing.T) {
+	resetStationTestDB(t)
+
+	st := db.Station{Identifier: "st_chain", Name: "Station Chain"}
+	require.NoError(t, db.EditStation(&st))
+
+	syncer := &chainedReplacementSyncer{
+		bEntered: make(chan struct{}),
+		bRelease: make(chan struct{}),
+	}
+	srv := &syncstation.Server{
+		InfoSyncer: syncer,
+		Notifier:   &fakeNotifier{},
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("POST "+syncwire.StationPath, srv)
+	httpSrv := httptest.NewServer(mux)
+	defer httpSrv.Close()
+	endpoint := httpSrv.URL + syncwire.StationPath
+
+	openAndSendHello := func() (*yamux.Session, net.Conn) {
+		conn, _, err := syncwire.DoUpgrade(context.Background(), &http.Client{}, endpoint, http.Header{
+			"X-Station-Identifier": {st.Identifier},
+		})
+		require.NoError(t, err)
+		sess, err := yamux.Client(conn, nil)
+		require.NoError(t, err)
+		stream, err := sess.Open()
+		require.NoError(t, err)
+		require.NoError(t, syncwire.WriteJSONFrame(stream, syncwire.FrameHello, syncwire.Hello{
+			Identifier:  st.Identifier,
+			ClientLogID: uuid.NewString(),
+			Devices:     common.StringMapMap{"dev1": {"water_level": "water_level"}},
+		}))
+		return sess, stream
+	}
+
+	// 1. Session A connects and marks station Normal.
+	sessA, streamA := openAndSendHello()
+	defer func() { _ = streamA.Close(); _ = sessA.Close() }()
+	kind, _, err := syncwire.ReadFrame(streamA, 0)
+	require.NoError(t, err)
+	require.Equal(t, syncwire.FrameHelloAck, kind)
+
+	// 2. Session B replaces A, then blocks inside SyncStationInfo before completing handshake.
+	sessB, streamB := openAndSendHello()
+	defer func() { _ = streamB.Close(); _ = sessB.Close() }()
+	select {
+	case <-syncer.bEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session B did not enter SyncStationInfo")
+	}
+
+	// 3. Session C arrives while B is still blocked inside SyncStationInfo (before HelloAck).
+	// Wait until C closes B's yamux session (proving C evicted B before B ever reached
+	// HelloAck/end-of-handshake), then unblock B so B exits and hands off to C.
+	sessC, streamC := openAndSendHello()
+	defer func() { _ = streamC.Close(); _ = sessC.Close() }()
+	select {
+	case <-sessB.CloseChan():
+	case <-time.After(3 * time.Second):
+		t.Fatal("session C did not evict session B while B was mid-handshake")
+	}
+	close(syncer.bRelease)
+
+	// C's handshake failure must write Disconnected because it inherited Normal ownership through B.
+	require.Eventually(t, func() bool {
+		stations, qErr := db.GetStations()
+		if qErr != nil || len(stations) != 1 {
+			return false
+		}
+		return stations[0].Status == common.Disconnected
+	}, 3*time.Second, 20*time.Millisecond, "station stuck in Normal after chained A->B->C replacement")
+
+	page, err := db.QueryStatusEvents(db.StatusEventFilter{
+		StationId: st.Id, Scope: "station", Limit: 10, IsAdmin: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 2)
+	require.Equal(t, common.Disconnected, page.Items[0].Status)
+	require.Equal(t, common.Normal, page.Items[1].Status)
 }

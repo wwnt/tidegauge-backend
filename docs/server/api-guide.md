@@ -1,13 +1,5 @@
 # Server API Guide
 
-Purpose: explain authentication, error format, REST resource endpoints, historical data access, and WebSocket streams on `tide_server`.
-
-Audience: API consumers, frontend developers, integrators, and operators.
-
-Related Docs: [tide_server guide](../../tide_server/README.md), [Documentation index](../README.md)
-
----
-
 ## Conventions
 
 - **Content-Type**: All JSON request and response bodies use `application/json; charset=utf-8`.

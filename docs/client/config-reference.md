@@ -1,11 +1,5 @@
 # Client Config Reference
 
-Purpose: describe `tide_client` runtime configuration and sample device config structure.
-
-Audience: operators and developers working on station deployment or debugging local device setup.
-
-Related Docs: [tide_client guide](../../tide_client/README.md), [Reverse SSH tunnel guide](reverse-ssh-tunnel.md), [SDI-12 noise mitigation](sdi-12-noise-mitigation.md)
-
 <!-- TOC -->
 * [Client Config Reference](#client-config-reference)
   * [config.json](#configjson)

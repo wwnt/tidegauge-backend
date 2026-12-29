@@ -1,11 +1,5 @@
 # SDI-12 Noise Mitigation
 
-Purpose: capture practical field guidance for reducing SDI-12 bus noise.
-
-Audience: hardware integrators and operators troubleshooting unstable SDI-12 sensors.
-
-Related Docs: [tide_client guide](../../tide_client/README.md), [Client config reference](config-reference.md)
-
 This document provides best practices and practical tips for reducing electrical noise on an SDI-12 bus, grounded in the SDI-12 Electrical Interface Specification (v1.3/v1.4) and field experience.
 
 ---

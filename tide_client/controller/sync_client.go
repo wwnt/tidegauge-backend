@@ -229,6 +229,7 @@ func runUploadSession(
 	dataSeq := state.AckedDataSeq
 	statusSeq := state.AckedStatusSeq
 	var (
+		catchupActive  bool
 		catchupBatches int
 		catchupPoints  int
 		catchupEvents  int
@@ -241,7 +242,7 @@ func runUploadSession(
 			return fmt.Errorf("read next batch: %w", err)
 		}
 		if batch.Empty() {
-			if catchupBatches >= 2 {
+			if catchupActive {
 				slog.Info("Backfill catch-up completed",
 					"batches", catchupBatches,
 					"points", catchupPoints,
@@ -251,6 +252,7 @@ func runUploadSession(
 					"duration", time.Since(catchupStart).Round(time.Millisecond),
 				)
 			}
+			catchupActive = false
 			catchupBatches = 0
 			catchupPoints = 0
 			catchupEvents = 0
@@ -266,6 +268,9 @@ func runUploadSession(
 
 		if catchupBatches == 0 {
 			catchupStart = time.Now()
+		}
+		if batch.DataHasMore || batch.StatusHasMore {
+			catchupActive = true
 		}
 		batchPoints := 0
 		for _, col := range batch.Columns {

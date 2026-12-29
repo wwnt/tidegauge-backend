@@ -630,25 +630,13 @@ func QueryRelayFeed(
 		return RelayFeedPage{}, err
 	}
 
-	var dataUpperSeq *int64
+	var dataCutoff *time.Time
 	if dataDelay > 0 {
-		cutoff := time.Now().UTC().Add(-dataDelay)
-		// Do not advance nextDataSeq past the earliest row still inside the delay window,
-		// otherwise rows at higher seqs would pull the cursor over it permanently.
-		var barrier sql.NullInt64
-		if err = tx.QueryRow(
-			`select min(seq) from item_data where seq > $1 and recorded_at > $2`,
-			dataAfter, cutoff,
-		).Scan(&barrier); err != nil {
-			return RelayFeedPage{}, err
-		}
-		if barrier.Valid {
-			v := barrier.Int64 - 1
-			dataUpperSeq = &v
-		}
+		c := time.Now().UTC().Add(-dataDelay)
+		dataCutoff = &c
 	}
 
-	columns, nextDataSeq, dataHasMore, err := queryRelayDataColumnsTx(tx, username, isAdmin, dataAfter, dataUpperSeq, limit)
+	columns, nextDataSeq, dataHasMore, err := queryRelayDataColumnsTx(tx, username, isAdmin, dataAfter, dataCutoff, limit)
 	if err != nil {
 		return RelayFeedPage{}, err
 	}
@@ -674,15 +662,12 @@ func queryRelayDataColumnsTx(
 	username string,
 	isAdmin bool,
 	dataAfter int64,
-	upperSeq *int64,
+	cutoff *time.Time,
 	limit int,
 ) (columns []syncwire.DataColumn, nextSeq int64, hasMore bool, err error) {
 	nextSeq = dataAfter
-	if upperSeq != nil && *upperSeq <= dataAfter {
-		return nil, dataAfter, false, nil
-	}
 
-	query := `
+	rows, err := tx.Query(`
 		select d.seq, i.station_id, i.name, d.recorded_at, d.value,
 		       case when $3 then true
 		            else exists (
@@ -692,15 +677,11 @@ func queryRelayDataColumnsTx(
 		       end as allowed
 		  from item_data d
 		  join items i on i.id = d.item_id
-		 where d.seq > $1`
-	args := []any{dataAfter, limit + 1, isAdmin, username}
-	if upperSeq != nil {
-		query += ` and d.seq <= $5`
-		args = append(args, *upperSeq)
-	}
-	query += ` order by d.seq asc limit $2`
-
-	rows, err := tx.Query(query, args...)
+		 where d.seq > $1
+		 order by d.seq asc
+		 limit $2`,
+		dataAfter, limit+1, isAdmin, username,
+	)
 	if err != nil {
 		return nil, dataAfter, false, err
 	}
@@ -719,6 +700,11 @@ func queryRelayDataColumnsTx(
 		)
 		if err = rows.Scan(&seq, &stationID, &itemName, &recordedAt, &value, &allowed); err != nil {
 			return nil, dataAfter, false, err
+		}
+		// Do not advance nextDataSeq past the earliest row still inside the delay window,
+		// otherwise rows at higher seqs would pull the cursor over it permanently.
+		if cutoff != nil && recordedAt.After(*cutoff) {
+			break
 		}
 		if scanned == limit {
 			hasMore = true

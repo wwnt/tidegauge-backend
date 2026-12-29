@@ -92,7 +92,18 @@ func QueryStatusEvents(f StatusEventFilter) (StatusEventPage, error) {
 	if f.BeforeSeq > 0 {
 		pTime := addArg(f.BeforeChangedAt.ToTime())
 		pSeq := addArg(f.BeforeSeq)
-		conds = append(conds, fmt.Sprintf("(e.changed_at, e.seq) < (%s, %s)", pTime, pSeq))
+		// Recover exact microsecond changed_at for legacy rows whose sub-ms fraction was truncated
+		// by the millisecond cursor format, while preserving the synthetic cursor fallback.
+		conds = append(conds, fmt.Sprintf(`(e.changed_at, e.seq) < (
+			coalesce(
+				(select changed_at from status_events
+				  where seq = %s
+				    and changed_at >= %s
+				    and changed_at < %s + interval '1 millisecond'),
+				%s
+			),
+			%s
+		)`, pSeq, pTime, pTime, pTime, pSeq))
 	}
 	if !f.IsAdmin {
 		pUser := addArg(f.Username)

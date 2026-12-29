@@ -1,15 +1,22 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"tide/internal/common"
+	"tide/internal/syncwire"
 	"tide/tide_server/db"
+	"tide/tide_server/relay"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/yamux"
@@ -283,4 +290,219 @@ func mockFillMissDataServer(conn net.Conn, permissions common.UUIDStringsMap) {
 		slog.Error("Failed to encode stations miss data in test", "error", err)
 		return
 	}
+}
+
+func TestFetchUpstreamLoopDebounceAndSingleOutageBump(t *testing.T) {
+	truncateDB(t)
+
+	prevRetry := upstreamRetryInterval
+	upstreamRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() { upstreamRetryInterval = prevRetry })
+
+	upstreamLogID := uuid.New()
+	stID := uuid.New()
+
+	// mode: 0=healthy, 1=single transient feed error then healthy, 2=sustained 500 outage
+	var mode atomic.Int32
+	var outageAttempts atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+	})
+	mux.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+		if mode.Load() == 2 {
+			outageAttempts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+			LogID:           upstreamLogID,
+			ConfigVersion:   1,
+			LatestDataSeq:   10,
+			LatestStatusSeq: 1,
+			Stations: []relay.ConfigStation{{
+				Id:         stID,
+				Identifier: "deb_st",
+				Name:       "Debounce St",
+				Cameras:    json.RawMessage(`[]`),
+				Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+				Items:      []relay.ConfigItem{{StationId: stID, Name: "wl", Type: "water_level", DeviceName: "d1"}},
+			}},
+			Available: common.UUIDStringsMap{stID: {"wl"}},
+		})
+	})
+	mux.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+		var req syncwire.RelayBackfillRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		b, err := syncwire.EncodeRelayBackfill(syncwire.RelayBackfill{
+			LogID:          upstreamLogID,
+			CompletedCount: len(req.Targets),
+		})
+		require.NoError(t, err)
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			mode.Store(0)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case 2:
+			outageAttempts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		select {
+		case <-time.After(30 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+			LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 10, NextStatusSeq: 1,
+		})
+		_, _ = w.Write(b)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	up := db.Upstream{Username: "u", Password: "p", Url: srv.URL}
+	require.NoError(t, db.EditUpstream(&up))
+	startSync(nil, up)
+	t.Cleanup(func() { stopUpstreamSync(up.Id) })
+
+	// 1. Wait for initial connection and availability sync.
+	require.Eventually(t, func() bool {
+		avail, err := db.GetAvailableItems()
+		return err == nil && len(avail) == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	s0, err := db.GetSyncState()
+	require.NoError(t, err)
+
+	// 2. Single transient disconnect must NOT clear available or bump config_version.
+	mode.Store(1)
+	require.Eventually(t, func() bool { return mode.Load() == 0 }, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+
+	avail, err := db.GetAvailableItems()
+	require.NoError(t, err)
+	require.Len(t, avail, 1, "single transient error must not clear available")
+	s1, err := db.GetSyncState()
+	require.NoError(t, err)
+	require.Equal(t, s0.ConfigVersion, s1.ConfigVersion, "single transient error must not bump config_version")
+
+	// 3. Sustained outage (5+ consecutive failures) clears available and bumps config_version ONCE.
+	mode.Store(2)
+	require.Eventually(t, func() bool {
+		return outageAttempts.Load() >= 5
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool {
+		a, gErr := db.GetAvailableItems()
+		return gErr == nil && len(a) == 0
+	}, 3*time.Second, 20*time.Millisecond)
+	s2, err := db.GetSyncState()
+	require.NoError(t, err)
+	require.Equal(t, s0.ConfigVersion+1, s2.ConfigVersion, "sustained outage must bump config_version at most once")
+
+	// 4. Recovery restores available with one bump.
+	mode.Store(0)
+	require.Eventually(t, func() bool {
+		a, gErr := db.GetAvailableItems()
+		return gErr == nil && len(a) == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	s3, err := db.GetSyncState()
+	require.NoError(t, err)
+	require.Equal(t, s0.ConfigVersion+2, s3.ConfigVersion)
+}
+
+func TestUpdateUpstreamWaitsForOldGoroutineWithoutDeadlock(t *testing.T) {
+	truncateDB(t)
+
+	prevRetry := upstreamRetryInterval
+	upstreamRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() { upstreamRetryInterval = prevRetry })
+
+	upstreamLogID := uuid.New()
+	stID := uuid.New()
+
+	makeSrv := func(onConfig func()) *httptest.Server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok"})
+		})
+		mux.HandleFunc("GET "+syncwire.RelayConfigPath, func(w http.ResponseWriter, r *http.Request) {
+			if onConfig != nil {
+				onConfig()
+			}
+			_ = json.NewEncoder(w).Encode(relay.ConfigSnapshot{
+				LogID:           upstreamLogID,
+				ConfigVersion:   1,
+				LatestDataSeq:   1,
+				LatestStatusSeq: 1,
+				Stations: []relay.ConfigStation{{
+					Id:         stID,
+					Identifier: "upd_st",
+					Name:       "Update St",
+					Cameras:    json.RawMessage(`[]`),
+					Devices:    []db.Device{{StationId: stID, Name: "d1", Specs: json.RawMessage(`null`)}},
+					Items:      []relay.ConfigItem{{StationId: stID, Name: "wl", Type: "water_level", DeviceName: "d1"}},
+				}},
+				Available: common.UUIDStringsMap{stID: {"wl"}},
+			})
+		})
+		mux.HandleFunc("POST "+syncwire.RelayBackfillPath, func(w http.ResponseWriter, r *http.Request) {
+			var req syncwire.RelayBackfillRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			b, _ := syncwire.EncodeRelayBackfill(syncwire.RelayBackfill{
+				LogID: upstreamLogID, CompletedCount: len(req.Targets),
+			})
+			_, _ = w.Write(b)
+		})
+		mux.HandleFunc("GET "+syncwire.RelayFeedPath, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(30 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			b, _ := syncwire.EncodeRelayFeed(syncwire.RelayFeed{
+				LogID: upstreamLogID, ConfigVersion: 1, NextDataSeq: 1, NextStatusSeq: 1,
+			})
+			_, _ = w.Write(b)
+		})
+		return httptest.NewServer(mux)
+	}
+
+	srv1 := makeSrv(nil)
+	defer srv1.Close()
+	srv2 := makeSrv(nil)
+	defer srv2.Close()
+
+	up := db.Upstream{Username: "u", Password: "p", Url: srv1.URL}
+	require.NoError(t, db.EditUpstream(&up))
+	startSync(nil, up)
+	t.Cleanup(func() { stopUpstreamSync(up.Id) })
+
+	require.Eventually(t, func() bool {
+		a, err := db.GetAvailableItems()
+		return err == nil && len(a) == 1
+	}, 3*time.Second, 20*time.Millisecond)
+
+	body, err := json.Marshal(map[string]string{
+		"url":      srv2.URL,
+		"username": "u",
+		"password": "p",
+	})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPut, "/upstreams/1", bytes.NewReader(body))
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+	UpdateUpstream(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// After UpdateUpstream completes, old goroutine has already exited before new goroutine started,
+	// so available must cleanly reflect srv2 without being wiped by a late old-goroutine cleanup.
+	require.Eventually(t, func() bool {
+		a, gErr := db.GetAvailableItems()
+		return gErr == nil && len(a) == 1
+	}, 3*time.Second, 20*time.Millisecond)
 }

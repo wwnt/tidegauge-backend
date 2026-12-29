@@ -26,7 +26,11 @@ import (
 )
 
 var (
-	editMu sync.Mutex
+	// upstreamMu serializes upstream create/update/delete lifecycle transitions.
+	// Lock ordering: always acquire upstreamMu before editMu, and never hold editMu
+	// while waiting for an upstream sync goroutine to exit.
+	upstreamMu sync.Mutex
+	editMu     sync.Mutex
 
 	serverLifecycle *lifecycle.Lifecycle
 

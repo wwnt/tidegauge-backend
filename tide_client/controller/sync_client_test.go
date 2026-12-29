@@ -1,12 +1,16 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,5 +252,120 @@ func TestSyncOnce_HTTPUpgradeNoClientTimeout(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("server handler did not finish")
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServeClientConn_BackfillCatchupLogOnlyWhenHasMore(t *testing.T) {
+	require.NoError(t, db.ResetFixtures())
+
+	var logBuf lockedBuffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	cConn, sConn := net.Pipe()
+	t.Cleanup(func() { _ = cConn.Close(); _ = sConn.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	notify := make(chan struct{}, 1)
+	clientErrCh := make(chan error, 1)
+	go func() {
+		clientErrCh <- serveClientConn(ctx, cConn, station1Info, nil, notify)
+	}()
+
+	sSess, err := yamux.Server(sConn, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sSess.Close() })
+
+	stream, err := sSess.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stream.Close() })
+
+	// Handshake
+	kind, _, err := syncwire.ReadFrame(stream, 0)
+	require.NoError(t, err)
+	require.Equal(t, syncwire.FrameHello, kind)
+	require.NoError(t, syncwire.WriteJSONFrame(stream, syncwire.FrameHelloAck, syncwire.HelloAck{
+		ServerLogID: uuid.NewString(),
+	}))
+
+	readAndAck := func() syncwire.Batch {
+		k, payload, rErr := syncwire.ReadFrame(stream, 0)
+		require.NoError(t, rErr)
+		require.Equal(t, syncwire.FramePushBatch, k)
+		batch, dErr := syncwire.DecodeBatch(payload)
+		require.NoError(t, dErr)
+		require.NoError(t, syncwire.WriteFrame(stream, syncwire.FramePushAck, syncwire.EncodePushAck(batch.DataMaxSeq, batch.StatusMaxSeq)))
+		return batch
+	}
+
+	// 1. Seed batch (<500 rows, HasMore=false) followed by 3 single-row live batches:
+	// must NOT emit "Backfill catch-up completed".
+	b := readAndAck()
+	require.False(t, b.DataHasMore)
+	require.False(t, b.StatusHasMore)
+
+	var lastLiveDataSeq int64
+	for i := 0; i < 3; i++ {
+		v := float64(i + 1)
+		changed, rErr := db.RecordRound([]db.Sample{{ItemName: "item1", RecordedAt: int64(10000 + i*1000), Value: &v}})
+		require.NoError(t, rErr)
+		require.True(t, changed)
+		signalNotify(notify)
+		lb := readAndAck()
+		require.False(t, lb.DataHasMore)
+		require.False(t, lb.StatusHasMore)
+		lastLiveDataSeq = lb.DataMaxSeq
+	}
+	require.Eventually(t, func() bool {
+		st, gErr := db.GetSyncState()
+		return gErr == nil && st.AckedDataSeq >= lastLiveDataSeq
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, strings.Count(logBuf.String(), "Backfill catch-up completed"),
+		"steady-state live batches must not log backfill catch-up completion; logs=%s", logBuf.String())
+
+	// 2. Enqueue >500 rows atomically in one RecordRound transaction so a real multi-batch backlog (DataHasMore=true) occurs.
+	backlog := make([]db.Sample, 510)
+	for i := range backlog {
+		v := float64(i)
+		backlog[i] = db.Sample{ItemName: "item1", RecordedAt: int64(20000 + i*1000), Value: &v}
+	}
+	_, err = db.RecordRound(backlog)
+	require.NoError(t, err)
+	signalNotify(notify)
+
+	b1 := readAndAck()
+	require.True(t, b1.DataHasMore, "first backlog batch should report DataHasMore=true")
+	b2 := readAndAck()
+	require.False(t, b2.DataHasMore, "second backlog batch should finish backlog")
+
+	require.Eventually(t, func() bool {
+		return strings.Count(logBuf.String(), "Backfill catch-up completed") == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	select {
+	case <-clientErrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client session did not exit on cancel")
 	}
 }

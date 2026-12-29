@@ -45,8 +45,38 @@ func (s *dbSuite) TestGetItemByID() {
 }
 
 func (s *dbSuite) TestRemoveAllAvailable() {
-	err := RemoveAvailableByUpstreamId(upstream1.Id)
+	n, err := RemoveAvailableByUpstreamId(upstream1.Id)
 	s.Require().NoError(err)
+	s.EqualValues(0, n, "initially unavailable item must report 0 rows removed")
+
+	updated, err := UpdateAvailableItems(upstream1.Id, map[uuid.UUID][]string{upstream1Station1.Id: {item1.Name}})
+	s.Require().NoError(err)
+	s.EqualValues(1, updated)
+
+	n, err = RemoveAvailableByUpstreamId(upstream1.Id)
+	s.Require().NoError(err)
+	s.EqualValues(1, n, "first removal must clear the available flag")
+
+	n, err = RemoveAvailableByUpstreamId(upstream1.Id)
+	s.Require().NoError(err)
+	s.EqualValues(0, n, "repeated removal must be a no-op")
+}
+
+func (s *dbSuite) TestEnsureItemNoStatus() {
+	// Fresh upstream item has status == "" -> transitions to NoStatus once.
+	n, err := EnsureItemNoStatus(upstream1Station1.Id, upstream1Item1.Name)
+	s.Require().NoError(err)
+	s.EqualValues(1, n)
+
+	// Idempotent on repeated calls.
+	n, err = EnsureItemNoStatus(upstream1Station1.Id, upstream1Item1.Name)
+	s.Require().NoError(err)
+	s.EqualValues(0, n)
+
+	// Must not overwrite an existing Normal/Abnormal status.
+	n, err = EnsureItemNoStatus(station1.Id, item1.Name)
+	s.Require().NoError(err)
+	s.EqualValues(0, n)
 }
 
 func (s *dbSuite) TestSyncItem() {

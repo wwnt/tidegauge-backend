@@ -99,6 +99,15 @@ func SyncItem(i Item) (int64, error) {
 	return checkResult(res, err)
 }
 
+// EnsureItemNoStatus sets a GPIO item's status to NoStatus if it has not been initialized yet.
+func EnsureItemNoStatus(stationId uuid.UUID, name string) (int64, error) {
+	res, err := TideDB.Exec(
+		`update items set status = $3 where station_id = $1 and name = $2 and status = ''`,
+		stationId, name, common.NoStatus,
+	)
+	return checkResult(res, err)
+}
+
 // DelItem soft-deletes an item so historical item_data rows referencing items(id) remain intact.
 func DelItem(stationId uuid.UUID, name string) (int64, error) {
 	res, err := TideDB.Exec(
@@ -180,19 +189,21 @@ func removeAvailableTx(tx *sql.Tx, stationId uuid.UUID, itemName string, upstrea
 	return err
 }
 
-func RemoveAvailableByUpstreamId(upstreamId int) error {
+func RemoveAvailableByUpstreamId(upstreamId int) (int64, error) {
 	tx, err := TideDB.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.Exec(
-		`update items set available = delete(available, $1::text)
-		  where station_id in (select station_id from upstream_stations where upstream_id=$1)`,
-		upstreamId,
+	res, err := tx.Exec(
+		`update items set available = delete(available, $2)
+		  where available ? $2
+		    and station_id in (select station_id from upstream_stations where upstream_id=$1)`,
+		upstreamId, strconv.Itoa(upstreamId),
 	)
+	n, err := checkResult(res, err)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return tx.Commit()
+	return n, tx.Commit()
 }

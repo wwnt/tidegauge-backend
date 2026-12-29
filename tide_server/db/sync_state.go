@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"time"
 
+	"tide/internal/common"
+
 	"github.com/google/uuid"
 )
 
@@ -82,8 +84,16 @@ func latestFeedSeqsQuery(q querier, dataDelay time.Duration) (dataSeq int64, sta
 	if dataDelay > 0 {
 		cutoff := time.Now().UTC().Add(-dataDelay)
 		var barrier sql.NullInt64
+		// Use a per-item lateral lookup so Postgres probes item_data_pkey (item_id, recorded_at)
+		// for only the recent delay window instead of scanning the entire item_data table.
 		if err = q.QueryRow(
-			`select min(seq) from item_data where recorded_at > $1`,
+			`select min(t.min_seq)
+			   from items i
+			   cross join lateral (
+			       select min(d.seq) as min_seq
+			         from item_data d
+			        where d.item_id = i.id and d.recorded_at > $1
+			   ) t`,
 			cutoff,
 		).Scan(&barrier); err != nil {
 			return 0, 0, err
@@ -102,4 +112,119 @@ func latestFeedSeqsQuery(q querier, dataDelay time.Duration) (dataSeq int64, sta
 		return 0, 0, err
 	}
 	return dataSeq, statusSeq, nil
+}
+
+// RelayConfigData holds a snapshot-consistent view of server configuration, sequence watermarks,
+// available items, and caller permissions read inside a single REPEATABLE READ read-only transaction.
+type RelayConfigData struct {
+	SyncState       SyncState
+	LatestDataSeq   int64
+	LatestStatusSeq int64
+	Stations        []StationFullInfo
+	DeviceRecords   []DeviceRecord
+	Available       []common.StationItemStruct
+	Permitted       map[uuid.UUID]map[string]struct{}
+}
+
+// QueryRelayConfigSnapshot loads all metadata required by GET /relay/config inside a single
+// REPEATABLE READ read-only transaction so stations, items, permissions, available flags,
+// config_version, and feed sequence watermarks are mutually consistent.
+func QueryRelayConfigSnapshot(username string, isAdmin bool, dataDelay time.Duration) (RelayConfigData, error) {
+	tx, err := TideDB.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	state, err := getSyncStateQuery(tx)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+	latestDataSeq, latestStatusSeq, err := latestFeedSeqsQuery(tx, dataDelay)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+
+	stations, err := queryAll(tx, func(rows *sql.Rows, s *Station) error {
+		return rows.Scan(&s.Id, &s.Identifier, &s.Name, &s.IpAddr, &s.Location, &s.Partner, &s.Cameras, &s.Status, &s.StatusChangedAt, &s.Upstream)
+	}, `select id, identifier, name, ip_addr, location, partner, cameras, status, status_changed_at, upstream
+	      from stations
+	     where deleted_at is null`)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+
+	devices, err := queryAll(tx, func(rows *sql.Rows, d *Device) error {
+		return rows.Scan(&d.StationId, &d.Name, &d.Specs, &d.LastMaintenance)
+	}, `select d.station_id, d.name, d.specs, d.last_maintenance
+	      from devices d
+	      join stations s on s.id = d.station_id
+	     where s.deleted_at is null`)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+	devicesByStation := make(map[uuid.UUID][]Device, len(stations))
+	for _, d := range devices {
+		devicesByStation[d.StationId] = append(devicesByStation[d.StationId], d)
+	}
+
+	items, err := queryAll(tx, func(rows *sql.Rows, i *Item) error {
+		return rows.Scan(&i.Id, &i.StationId, &i.Name, &i.Type, &i.DeviceName, &i.Status, &i.StatusChangedAt, &i.Available)
+	}, `select i.id, i.station_id, i.name, i.type, coalesce(i.device_name, ''), i.status, i.status_changed_at, i.available!=''
+	      from items i
+	      join stations s on s.id = i.station_id
+	     where i.deleted_at is null and s.deleted_at is null`)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+	itemsByStation := make(map[uuid.UUID][]Item, len(stations))
+	var available []common.StationItemStruct
+	for _, it := range items {
+		itemsByStation[it.StationId] = append(itemsByStation[it.StationId], it)
+		if it.Available {
+			available = append(available, common.StationItemStruct{
+				StationId: it.StationId,
+				ItemName:  it.Name,
+			})
+		}
+	}
+
+	stationsFull := make([]StationFullInfo, 0, len(stations))
+	for _, st := range stations {
+		stationsFull = append(stationsFull, StationFullInfo{
+			Station: st,
+			Devices: devicesByStation[st.Id],
+			Items:   itemsByStation[st.Id],
+		})
+	}
+
+	deviceRecords, err := queryAll(tx, func(rows *sql.Rows, dr *DeviceRecord) error {
+		return rows.Scan(&dr.Id, &dr.StationId, &dr.DeviceName, &dr.Record, &dr.CreatedAt, &dr.UpdatedAt, &dr.Version)
+	}, `select id, station_id, device_name, record, created_at, updated_at, version
+	      from device_record
+	     where station_id in (select id from stations where deleted_at is null)`)
+	if err != nil {
+		return RelayConfigData{}, err
+	}
+
+	var permitted map[uuid.UUID]map[string]struct{}
+	if !isAdmin {
+		permitted, err = loadPermittedTargetsTx(tx, username)
+		if err != nil {
+			return RelayConfigData{}, err
+		}
+	}
+
+	return RelayConfigData{
+		SyncState:       state,
+		LatestDataSeq:   latestDataSeq,
+		LatestStatusSeq: latestStatusSeq,
+		Stations:        stationsFull,
+		DeviceRecords:   deviceRecords,
+		Available:       available,
+		Permitted:       permitted,
+	}, nil
 }

@@ -86,6 +86,7 @@ type DownstreamConfig struct {
 	AuthClient        *upstreamauth.Client
 	EditLock          *sync.Mutex
 	Notifier          DownstreamNotifier
+	OnConnected       func()
 	FeedLimit         int
 	BackfillDataLimit int
 	FeedWaitSec       int
@@ -114,6 +115,7 @@ type downstreamSession struct {
 	dataCursor   int64
 	statusCursor int64
 	identifiers  map[uuid.UUID]string
+	gpioItems    map[db.UpstreamScopeTarget]struct{}
 
 	dataCatchingUp         bool
 	statusCatchingUp       bool
@@ -188,8 +190,7 @@ func (s *downstreamSession) bootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	identifiers, err := applyConfigSnapshot(s.cfg, snap)
-	if err != nil {
+	if err = s.applySnapshot(snap); err != nil {
 		return err
 	}
 
@@ -268,7 +269,6 @@ func (s *downstreamSession) bootstrap(ctx context.Context) error {
 		}
 	}
 
-	s.identifiers = identifiers
 	s.cfgVer = snap.ConfigVersion
 
 	if err = s.reconcileAndDrainStatus(ctx, snap); err != nil {
@@ -287,6 +287,9 @@ func (s *downstreamSession) bootstrap(ctx context.Context) error {
 		"status_catching_up", s.statusCatchingUp,
 		"pending_data_backfill_targets", len(s.pendingData),
 	)
+	if s.cfg.OnConnected != nil {
+		s.cfg.OnConnected()
+	}
 	return nil
 }
 
@@ -320,7 +323,7 @@ func (s *downstreamSession) runLoop(ctx context.Context) error {
 		}
 
 		pollWait := s.waitSec
-		if len(s.pendingData) > 0 {
+		if len(s.pendingData) > 0 || s.dataCatchingUp || s.statusCatchingUp {
 			pollWait = 0
 		}
 
@@ -345,13 +348,25 @@ func (s *downstreamSession) runLoop(ctx context.Context) error {
 			continue
 		}
 
+		if feed.ConfigVersion != s.cfgVer {
+			s.cfg.log().Info("Upstream config_version changed, refreshing snapshot",
+				"upstream_id", s.cfg.UpstreamID, "old_cfg_ver", s.cfgVer, "new_cfg_ver", feed.ConfigVersion)
+			prevLogID := s.activeLogID
+			if err = s.refreshConfig(ctx); err != nil {
+				return err
+			}
+			if s.activeLogID != prevLogID {
+				continue
+			}
+		}
+
 		isDataBackfill := s.dataCatchingUp || feed.DataHasMore
 		isStatusBackfill := s.statusCatchingUp || feed.StatusHasMore
 
-		points := columnsToIngestPoints(feed.Columns)
-		events := statusEventsToIngest(feed.StatusEvents)
+		points := columnsToIngestPoints(feed.Columns, s.gpioItems, s.identifiers)
+		events := statusEventsToIngest(feed.StatusEvents, s.identifiers)
 
-		if len(points) > 0 || len(events) > 0 || feed.NextDataSeq != s.dataCursor || feed.NextStatusSeq != s.statusCursor {
+		if len(points) > 0 || len(events) > 0 {
 			res, err := db.Ingest(points, events, nil, &db.UpstreamCursorUpdate{
 				UpstreamID:   s.cfg.UpstreamID,
 				LogID:        s.activeLogID,
@@ -377,6 +392,12 @@ func (s *downstreamSession) runLoop(ctx context.Context) error {
 					StatusBackfill: isStatusBackfill,
 				})
 			}
+		} else if feed.NextDataSeq != s.dataCursor || feed.NextStatusSeq != s.statusCursor {
+			if err := db.SetUpstreamCursor(s.cfg.UpstreamID, s.activeLogID, feed.NextDataSeq, feed.NextStatusSeq); err != nil {
+				return err
+			}
+			s.dataCursor = feed.NextDataSeq
+			s.statusCursor = feed.NextStatusSeq
 		}
 
 		s.dataCatchingUp = feed.DataHasMore
@@ -388,15 +409,17 @@ func (s *downstreamSession) runLoop(ctx context.Context) error {
 			s.statusCatchupHadEvents = false
 			clear(s.pendingFeedStatuses)
 		}
-
-		if feed.ConfigVersion != s.cfgVer {
-			s.cfg.log().Info("Upstream config_version changed, refreshing snapshot",
-				"upstream_id", s.cfg.UpstreamID, "old_cfg_ver", s.cfgVer, "new_cfg_ver", feed.ConfigVersion)
-			if err = s.refreshConfig(ctx); err != nil {
-				return err
-			}
-		}
 	}
+}
+
+func (s *downstreamSession) applySnapshot(snap ConfigSnapshot) error {
+	identifiers, err := applyConfigSnapshot(s.cfg, snap)
+	if err != nil {
+		return err
+	}
+	s.identifiers = identifiers
+	s.gpioItems = extractGPIOItems(snap)
+	return nil
 }
 
 func (s *downstreamSession) refreshConfig(ctx context.Context) error {
@@ -404,11 +427,9 @@ func (s *downstreamSession) refreshConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	identifiers, err := applyConfigSnapshot(s.cfg, snap)
-	if err != nil {
+	if err = s.applySnapshot(snap); err != nil {
 		return err
 	}
-	s.identifiers = identifiers
 	if snap.LogID != s.activeLogID {
 		s.cfg.log().Warn("Upstream log_id changed during config refresh, resetting cursors and scopes",
 			"upstream_id", s.cfg.UpstreamID, "old_log_id", s.activeLogID, "new_log_id", snap.LogID)
@@ -423,11 +444,9 @@ func (s *downstreamSession) resetOnLogIDChange(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	identifiers, err := applyConfigSnapshot(s.cfg, snap)
-	if err != nil {
+	if err = s.applySnapshot(snap); err != nil {
 		return err
 	}
-	s.identifiers = identifiers
 	return s.applyLogIDReset(ctx, snap)
 }
 
@@ -467,11 +486,9 @@ func (s *downstreamSession) reconcileAndDrainStatus(ctx context.Context, snap Co
 				if err != nil {
 					return err
 				}
-				identifiers, appErr := applyConfigSnapshot(s.cfg, snap)
-				if appErr != nil {
+				if appErr := s.applySnapshot(snap); appErr != nil {
 					return appErr
 				}
-				s.identifiers = identifiers
 				if snap.LogID != s.activeLogID {
 					return s.applyLogIDReset(ctx, snap)
 				}
@@ -485,12 +502,40 @@ func (s *downstreamSession) reconcileAndDrainStatus(ctx context.Context, snap Co
 				return err
 			}
 		}
-		s.pendingData = pendingData
-		s.dataHasAfter = false
-		s.dataAfterMicro = 0
+		s.pendingData, s.dataHasAfter, s.dataAfterMicro = mergePendingDataCursor(
+			s.pendingData, s.dataHasAfter, s.dataAfterMicro, pendingData,
+		)
 		return nil
 	}
 	return errors.New("relay downstream: exceeded config refresh retries during status backfill")
+}
+
+// mergePendingDataCursor preserves the in-progress keyset cursor on prev[0] across a config
+// refresh whenever prev[0] is still pending, avoiding a restart from page 1 on unrelated
+// config_version bumps.
+func mergePendingDataCursor(
+	prev []db.UpstreamScopeTarget,
+	prevHasAfter bool,
+	prevAfterMicro int64,
+	next []db.UpstreamScopeTarget,
+) ([]db.UpstreamScopeTarget, bool, int64) {
+	if !prevHasAfter || len(prev) == 0 || len(next) == 0 {
+		return next, false, 0
+	}
+	active := prev[0]
+	for i, t := range next {
+		if t == active {
+			if i > 0 {
+				reordered := make([]db.UpstreamScopeTarget, len(next))
+				reordered[0] = active
+				copy(reordered[1:i+1], next[:i])
+				copy(reordered[i+1:], next[i+1:])
+				next = reordered
+			}
+			return next, true, prevAfterMicro
+		}
+	}
+	return next, false, 0
 }
 
 func (s *downstreamSession) drainStatusBackfill(ctx context.Context, targets []db.UpstreamScopeTarget) error {
@@ -528,7 +573,7 @@ func (s *downstreamSession) drainStatusBackfill(ctx context.Context, targets []d
 			return err
 		}
 
-		events := statusEventsToIngest(resp.StatusEvents)
+		events := statusEventsToIngest(resp.StatusEvents, s.identifiers)
 		completed := batch[:resp.CompletedCount]
 
 		res, err := db.IngestBackfill(nil, events, &db.UpstreamScopeUpdate{
@@ -590,7 +635,7 @@ func (s *downstreamSession) stepDataBackfill(ctx context.Context) error {
 		return err
 	}
 
-	points := columnsToIngestPoints(resp.Columns)
+	points := columnsToIngestPoints(resp.Columns, s.gpioItems, s.identifiers)
 	completed := batch[:resp.CompletedCount]
 
 	res, err := db.IngestBackfill(points, nil, &db.UpstreamScopeUpdate{
@@ -697,28 +742,68 @@ func toWireTargets(targets []db.UpstreamScopeTarget) []syncwire.BackfillTarget {
 	return out
 }
 
-func columnsToIngestPoints(cols []syncwire.DataColumn) []db.IngestPoint {
+func isConfigItemGPIO(it ConfigItem) bool {
+	return it.IsGPIO || it.Type == "gpio_state"
+}
+
+func extractGPIOItems(snap ConfigSnapshot) map[db.UpstreamScopeTarget]struct{} {
+	var out map[db.UpstreamScopeTarget]struct{}
+	for _, st := range snap.Stations {
+		for _, it := range st.Items {
+			if isConfigItemGPIO(it) {
+				if out == nil {
+					out = make(map[db.UpstreamScopeTarget]struct{})
+				}
+				out[db.UpstreamScopeTarget{StationID: st.Id, ItemName: it.Name}] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func columnsToIngestPoints(
+	cols []syncwire.DataColumn,
+	gpioItems map[db.UpstreamScopeTarget]struct{},
+	allowedStations map[uuid.UUID]string,
+) []db.IngestPoint {
 	total := 0
 	for _, col := range cols {
+		if allowedStations != nil {
+			if _, ok := allowedStations[col.StationID]; !ok {
+				continue
+			}
+		}
 		total += len(col.Timestamps)
 	}
 	points := make([]db.IngestPoint, 0, total)
 	for _, col := range cols {
+		if allowedStations != nil {
+			if _, ok := allowedStations[col.StationID]; !ok {
+				continue
+			}
+		}
+		_, isGPIO := gpioItems[db.UpstreamScopeTarget{StationID: col.StationID, ItemName: col.ItemName}]
 		for i, ts := range col.Timestamps {
 			points = append(points, db.IngestPoint{
 				StationID:  col.StationID,
 				ItemName:   col.ItemName,
 				RecordedAt: time.UnixMilli(ts),
 				Value:      col.Values[i],
+				IsGPIO:     isGPIO,
 			})
 		}
 	}
 	return points
 }
 
-func statusEventsToIngest(src []syncwire.StatusEvent) []db.IngestStatusEvent {
+func statusEventsToIngest(src []syncwire.StatusEvent, allowedStations map[uuid.UUID]string) []db.IngestStatusEvent {
 	events := make([]db.IngestStatusEvent, 0, len(src))
 	for _, ev := range src {
+		if allowedStations != nil {
+			if _, ok := allowedStations[ev.StationID]; !ok {
+				continue
+			}
+		}
 		events = append(events, db.IngestStatusEvent{
 			StationID: ev.StationID,
 			ItemName:  ev.ItemName,
@@ -906,6 +991,13 @@ func applyConfigSnapshot(cfg DownstreamConfig, snap ConfigSnapshot) (map[uuid.UU
 				return nil, err
 			} else if n > 0 {
 				configChanged = true
+			}
+			if isConfigItemGPIO(it) {
+				if n, err := db.EnsureItemNoStatus(stCfg.Id, it.Name); err != nil {
+					return nil, err
+				} else if n > 0 {
+					configChanged = true
+				}
 			}
 		}
 

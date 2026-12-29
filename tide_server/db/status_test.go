@@ -98,3 +98,46 @@ func (s *dbSuite) TestQueryStatusEventsAndIntervals() {
 		{Status: common.Normal, StartedAt: 1300, EndedAt: 1400},
 	}, intervals)
 }
+
+func (s *dbSuite) TestQueryStatusEventsSubMillisecondCursorPagination() {
+	// Insert 4 legacy sub-millisecond events within the same millisecond (10000ms + 100..400µs).
+	base := time.UnixMilli(10000).UTC()
+	details := []string{"e1", "e2", "e3", "e4"}
+	for i, d := range details {
+		_, err := TideDB.Exec(
+			`insert into status_events(station_id, item_name, changed_at, status, detail) values ($1, '', $2, $3, $4)`,
+			station1.Id,
+			base.Add(time.Duration(i+1)*100*time.Microsecond),
+			common.Normal,
+			d,
+		)
+		s.Require().NoError(err)
+	}
+
+	var (
+		got             []string
+		beforeChangedAt custype.UnixMs
+		beforeSeq       int64
+	)
+	for {
+		page, err := QueryStatusEvents(StatusEventFilter{
+			StationId:       station1.Id,
+			Scope:           "station",
+			BeforeChangedAt: beforeChangedAt,
+			BeforeSeq:       beforeSeq,
+			Limit:           1,
+			IsAdmin:         true,
+		})
+		s.Require().NoError(err)
+		for _, ev := range page.Items {
+			got = append(got, ev.Detail)
+		}
+		if !page.HasMore {
+			break
+		}
+		last := page.Items[len(page.Items)-1]
+		beforeChangedAt = last.ChangedAt
+		beforeSeq = last.Seq
+	}
+	s.Equal([]string{"e4", "e3", "e2", "e1"}, got, "ms cursor pagination must not skip sub-millisecond legacy events")
+}

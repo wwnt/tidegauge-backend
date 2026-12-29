@@ -550,13 +550,16 @@ func CreateUpstream(w http.ResponseWriter, r *http.Request) {
 		Password: req.Password,
 		Url:      req.Url,
 	}
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
 	editMu.Lock()
-	defer editMu.Unlock()
 	if err := db.EditUpstream(&upstream); err != nil {
+		editMu.Unlock()
 		slog.Error("Failed to create upstream", "error", err)
 		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to create upstream")
 		return
 	}
+	editMu.Unlock()
 	startSync(serverLifecycle, upstream)
 	writeJSON(w, http.StatusCreated, toUpstreamResponse(upstream))
 }
@@ -584,9 +587,11 @@ func UpdateUpstream(w http.ResponseWriter, r *http.Request) {
 		Password: req.Password,
 		Url:      req.Url,
 	}
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
 	editMu.Lock()
-	defer editMu.Unlock()
 	if err := db.EditUpstream(&upstream); err != nil {
+		editMu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
 			writeProblem(w, http.StatusNotFound, errCodeNotFound, "upstream not found")
 			return
@@ -595,9 +600,8 @@ func UpdateUpstream(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, errCodeInternal, "failed to update upstream")
 		return
 	}
-	if value, ok := recvConnections.Load(upstream.Id); ok {
-		value.(*upstreamSyncState).cancel()
-	}
+	editMu.Unlock()
+	stopUpstreamSync(upstream.Id)
 	startSync(serverLifecycle, upstream)
 	writeJSON(w, http.StatusOK, toUpstreamResponse(upstream))
 }
@@ -608,6 +612,10 @@ func DeleteUpstream(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid upstream id")
 		return
 	}
+
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
+	stopUpstreamSync(id)
 
 	editMu.Lock()
 	defer editMu.Unlock()
@@ -621,8 +629,5 @@ func DeleteUpstream(w http.ResponseWriter, r *http.Request) {
 		hub.Publish(BrokerConfig, SendMsgStruct{Type: kMsgDelUpstreamStation, Body: stationId}, nil)
 	}
 	bumpConfigAndNotify()
-	if value, ok := recvConnections.LoadAndDelete(id); ok {
-		value.(*upstreamSyncState).cancel()
-	}
 	w.WriteHeader(http.StatusNoContent)
 }

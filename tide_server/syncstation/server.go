@@ -297,6 +297,11 @@ func (s *Server) handleSession(
 		case <-time.After(5 * time.Second):
 		}
 		replacedNormal = prev.markedNormal.Load()
+		if replacedNormal {
+			// Carry forward online ownership immediately so a third concurrent connection
+			// replacing sc before handshake finishes still knows the station is Normal.
+			sc.markedNormal.Store(true)
+		}
 	}
 
 	identifiers := map[uuid.UUID]string{stationID: hello.Identifier}
@@ -322,7 +327,7 @@ func (s *Server) handleSession(
 				res, dErr := db.Ingest(nil, []db.IngestStatusEvent{{
 					StationID: stationID,
 					ItemName:  "",
-					ChangedAt: time.Now(),
+					ChangedAt: time.Now().UTC().Truncate(time.Millisecond),
 					Status:    common.Disconnected,
 				}}, nil, nil)
 				if dErr != nil {
@@ -375,7 +380,7 @@ func (s *Server) handleSession(
 		onRes, err := db.Ingest(nil, []db.IngestStatusEvent{{
 			StationID: stationID,
 			ItemName:  "",
-			ChangedAt: time.Now(),
+			ChangedAt: time.Now().UTC().Truncate(time.Millisecond),
 			Status:    common.Normal,
 		}}, nil, nil)
 		if err != nil {
